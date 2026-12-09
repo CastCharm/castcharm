@@ -673,3 +673,23 @@ def test_peer_address_is_read_while_the_connection_is_open(monkeypatch):
     assert body == b"<rss/>" and private is True
     # And an address that can't be read at all counts as public (fail closed).
     assert N.from_private_address(httpx.Response(200, extensions={"network_stream": sock})) is False
+
+
+def test_a_chain_of_tracking_redirects_is_followed_but_a_loop_is_not():
+    """Ad-supported podcasts send an episode through several tracking
+    services (six hops is common) before the audio; a loop still stops."""
+    import httpx
+    from app.netfetch import MAX_REDIRECTS, safe_client
+
+    def hops(request):
+        if request.url.path == "/loop":
+            return httpx.Response(302, headers={"Location": "/loop"})
+        n = int(request.url.path.strip("/"))
+        return httpx.Response(302, headers={"Location": f"/{n - 1}"}) if n else httpx.Response(200, content=b"audio")
+
+    assert MAX_REDIRECTS == 20
+    with safe_client(allow_private=True, transport=httpx.MockTransport(hops)) as c:
+        r = c.get("http://tracker.test/6")
+        assert r.content == b"audio" and len(r.history) == 6
+        with pytest.raises(httpx.TooManyRedirects):
+            c.get("http://tracker.test/loop")
