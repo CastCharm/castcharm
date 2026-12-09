@@ -1,6 +1,6 @@
 from datetime import datetime
-from typing import Any, Optional
-from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
+from typing import Optional
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.limits import MAX_CONCURRENT_DOWNLOADS, MAX_PAGE_SIZE
 
@@ -141,6 +141,27 @@ class GlobalSettingsUpdate(BaseModel):
         return v
 
 
+class UserSettingsOut(BaseModel):
+    """What a non-admin account sees of settings: only what is theirs, plus
+    the instance timezone read-only (every date on every page is rendered in it)."""
+    timezone: str = "UTC"
+    theme: str = "midnight"
+    default_play_order: str = "oldest"
+    auto_played_threshold: int = 95
+    show_suggested_listening: bool = True
+    episode_page_size: Optional[int] = 10000
+    auto_download_new: bool = True
+    autoclean_enabled: bool = False
+    autoclean_mode: str = "unplayed"
+    keep_latest: Optional[int] = None
+    keep_unplayed: bool = True
+    filename_date_prefix: bool = True
+    filename_episode_number: bool = True
+    organize_by_year: bool = True
+    save_xml: bool = True
+    default_id3_mapping: dict[str, str] = {}
+
+
 class GlobalSettingsOut(GlobalSettingsBase):
     id: int
     # Computed in the settings router: whether a destination/token is saved,
@@ -187,7 +208,22 @@ class ApiKeyOut(BaseModel):
     created_at: datetime
     last_used_at: Optional[datetime] = None
 
+    # The account it acts as, who issued it, and where it was last
+    # seen. created_by_admin is true for a key an admin minted on the user's
+    # behalf (the Users page), false for one the user made.
+    user_id: Optional[int] = None
+    created_by: Optional[int] = None
+    last_used_ip: Optional[str] = None
+    last_used_user_agent: Optional[str] = None
+    created_by_admin: bool = False
+
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def _issued_by(self):
+        self.created_by_admin = (self.created_by is not None and self.user_id is not None
+                                 and self.created_by != self.user_id)
+        return self
 
 
 class ApiKeyCreated(ApiKeyOut):
@@ -336,6 +372,16 @@ class FeedOut(BaseModel):
     play_order: str = "oldest"
     # Only filled by GET /api/feeds/{id} for play_order == 'oldest'.
     next_up: Optional[NextUpOut] = None
+    # Who owns it and what the caller may do with it. For a
+    # podcast shared with the caller, url is reduced to its origin and
+    # download_path / podcast_folder are withheld.
+    owner_id: Optional[int] = None
+    owner_username: Optional[str] = None
+    is_owner: bool = True
+    permissions: dict[str, bool] = {}
+    # Owner only: who it is shared with and what they may do. Null for a
+    # sharee, who does not learn who else listens.
+    shared_with: Optional[list[dict]] = None
 
     model_config = {"from_attributes": True}
 
@@ -355,6 +401,9 @@ class EpisodeOut(BaseModel):
     title: Optional[str]
     guid: str
     enclosure_url: Optional[str]
+    # Whether there is something to download. Sharees never get the URL
+    # itself (see redact_for_sharee), so clients ask this instead.
+    has_enclosure: bool = False
     enclosure_type: Optional[str]
     enclosure_length: Optional[int]
     published_at: Optional[datetime]
@@ -388,6 +437,8 @@ class EpisodeOut(BaseModel):
     feed_title: Optional[str] = None
     feed_play_order: Optional[str] = None   # 'newest' | 'oldest' (listen in order)
     feed_image_url: Optional[str] = None
+    # What the caller may do with this episode's podcast (see FeedOut.permissions).
+    permissions: dict[str, bool] = {}
 
     model_config = {"from_attributes": True}
 
@@ -401,6 +452,12 @@ class EpisodeOut(BaseModel):
 # "any".  Kept deliberately small so the phone can evaluate the same rules
 # offline over its local episode table.  Unknown keys are rejected so a typo
 # never silently widens a list.
+
+    @model_validator(mode="after")
+    def _note_enclosure(self):
+        self.has_enclosure = self.has_enclosure or bool(self.enclosure_url)
+        return self
+
 
 class SmartFeedsRule(BaseModel):
     model_config = {"extra": "forbid"}

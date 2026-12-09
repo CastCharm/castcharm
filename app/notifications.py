@@ -256,10 +256,17 @@ def flush() -> Optional[DeliveryResult]:
         # auto-download has usually moved a new episode from "pending" to
         # "queued" or even "downloaded". Only duplicates the server suppressed
         # ("skipped") and hidden rows are left out.
+        # The destination is the admin's, so the message covers only podcasts
+        # the admin can see — not what other accounts follow.
+        from app.access import accessible_feed_ids
+        from app.models import User
+        from app.users import root_admin_id
+        admin = db.get(User, root_admin_id(db))
         episodes = (
             db.query(Episode)
             .options(joinedload(Episode.feed))
-            .filter(Episode.id.in_(ids), Episode.status != "skipped", Episode.hidden.is_(False))
+            .filter(Episode.id.in_(ids), Episode.status != "skipped", Episode.hidden.is_(False),
+                    Episode.feed_id.in_(accessible_feed_ids(db, admin)))
             .all()
         )
         if not episodes:

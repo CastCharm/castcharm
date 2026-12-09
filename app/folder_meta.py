@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from typing import Optional
+from app.paths import open_for_writing
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ def write_folder_metadata(feed, folder: str) -> None:
             if val is not None:
                 meta[key] = val
         path = os.path.join(folder, METADATA_FILENAME)
-        with open(path, "w", encoding="utf-8") as f:
+        with open_for_writing(path, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2, ensure_ascii=False)
     except Exception as exc:
         log.warning("Could not write folder metadata to %s: %s", folder, exc)

@@ -115,11 +115,21 @@ def resolve_feed_url(url: str) -> str:
     return url
 
 
-def fetch_feed_metadata(url: str) -> dict[str, Any]:
-    """Fetch and parse a feed URL, returning top-level metadata only."""
+def _parse_remote(url: str, allow_private: bool = False):
+    """feedparser over a body fetched by app.netfetch, so every redirect hop
+    is host-checked and the response is size-capped. Returns (parsed, whether
+    it came from a private address)."""
+    from app.netfetch import fetch_bytes
+    body, headers, private = fetch_bytes(url, allow_private=allow_private, timeout=30, user_agent="CastCharm/1.0")
+    return feedparser.parse(body, response_headers={"content-type": headers.get("content-type", "")}), private
+
+
+def fetch_feed_metadata(url: str, allow_private: bool = False) -> dict[str, Any]:
+    """Fetch and parse a feed URL, returning top-level metadata only.
+    *allow_private*: the caller is an admin (a LAN-hosted feed is theirs to follow)."""
     from app.utils import validate_http_url
-    validate_http_url(url)
-    parsed = feedparser.parse(url)
+    validate_http_url(url, public_only=not allow_private)
+    parsed, _ = _parse_remote(url, allow_private)
     if parsed.get("bozo") and not parsed.get("entries"):
         exc = parsed.get("bozo_exception")
         raise ValueError(f"Failed to parse feed: {exc}")
@@ -360,10 +370,16 @@ def sync_feed_episodes(
     """
     source = parse_url or feed.url
     if not parse_url:
-        # source is a live network URL supplied by the user — enforce http(s) only
+        # source is a live network URL supplied by a user — enforce http(s),
+        # public hosts only unless the podcast belongs to an admin, and fetch
+        # it through the guarded client
+        from app.netfetch import owner_may_use_private
         from app.utils import validate_http_url
-        validate_http_url(source)
-    parsed = feedparser.parse(source)
+        allow_private = owner_may_use_private(feed, db)
+        validate_http_url(source, public_only=not allow_private)
+        parsed, feed.on_private_network = _parse_remote(source, allow_private)
+    else:
+        parsed = feedparser.parse(source)
     if parsed.get("bozo") and not parsed.get("entries"):
         exc = parsed.get("bozo_exception")
         raise ValueError(f"Failed to parse feed: {exc}")
@@ -645,7 +661,7 @@ def sync_feed_episodes(
         from app.downloader import get_podcast_folder, ensure_feed_cover
         from app.routers.feeds import invalidate_cover_cache
         folder = get_podcast_folder(feed, db)
-        if ensure_feed_cover(feed, folder):
+        if ensure_feed_cover(feed, folder, db):
             invalidate_cover_cache(folder)
     except Exception as exc:
         log.warning("Could not refresh cover art for feed %d: %s", feed.id, exc)

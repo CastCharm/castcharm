@@ -110,11 +110,12 @@ function _stepBody(step) {
 
 function _stepLogin() {
   return `
-    <h2 class="wiz-title">Secure your instance</h2>
+    <h2 class="wiz-title">Create the admin account</h2>
     <p class="wiz-desc">
-      Set up a username and password to protect your library. If you're
+      This account manages the server: it can add other people later and
+      keeps its own files at the root of the download folder. If you're
       behind a reverse proxy with built-in auth (Authelia, Authentik, etc.)
-      you can skip this step.
+      you can skip this step and the instance runs as a single admin.
     </p>
     <div class="form-group">
       <label class="form-label">Username</label>

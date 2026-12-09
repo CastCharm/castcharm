@@ -696,13 +696,34 @@ class FileMeta:
     toks: frozenset = frozenset()
 
 
-def _collect_audio_files(directory: str) -> list[str]:
+def _collect_audio_files(directory: str, db: Optional[Session] = None) -> list[str]:
+    """Every audio file under *directory*. The accounts folder (users/) is
+    never descended into unless the walk started inside the importer's own
+    sandbox there: an admin importing from the download root must not sweep
+    up everyone else's files. *db* supplies the download root; without it
+    (unit tests on a bare directory) nothing is pruned."""
+    from app.models import GlobalSettings
+    from app.paths import is_within, users_dir
+    udir = None
+    if db is not None:
+        udir = os.path.realpath(users_dir(db.query(GlobalSettings).first()))
+    inside_users = udir is None or is_within(directory, udir)
     out: list[str] = []
     for root, dirs, files in os.walk(directory):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        keep = []
+        for d in sorted(dirs):
+            if d.startswith("."):
+                continue
+            if not inside_users and os.path.realpath(os.path.join(root, d)) == udir:
+                continue
+            keep.append(d)
+        dirs[:] = keep
         for fname in files:
-            if os.path.splitext(fname)[1].lower() in AUDIO_EXTENSIONS:
-                out.append(os.path.join(root, fname))
+            path = os.path.join(root, fname)
+            # A link could name any file on the server, another account's
+            # included; os.walk already leaves linked folders alone.
+            if os.path.splitext(fname)[1].lower() in AUDIO_EXTENSIONS and not os.path.islink(path):
+                out.append(path)
     out.sort(key=_natural_key)
     return out
 
@@ -1213,19 +1234,14 @@ def _get_feed_filename_settings(feed: Feed, db: Session, overrides: Optional[dic
 
     overrides = overrides or {}
     gs = _get_effective_settings(feed, db)
-    base_dir    = _effective(feed.download_path,           gs.download_path,           "/downloads")
+    from app.downloader import get_podcast_folder
+    base_dir, folder_raw = os.path.split(get_podcast_folder(feed, db))
     date_prefix = overrides.get("date_prefix",
                   _effective(feed.filename_date_prefix,    gs.filename_date_prefix,    True))
     ep_num_pfx  = overrides.get("ep_num_prefix",
                   _effective(feed.filename_episode_number, gs.filename_episode_number, True))
     by_year     = overrides.get("organize_by_year",
                   _effective(feed.organize_by_year,        gs.organize_by_year,        True))
-
-    if feed.primary_feed_id:
-        primary = db.query(Feed).filter(Feed.id == feed.primary_feed_id).first()
-        folder_raw = (primary.podcast_group or primary.title) if primary else (feed.podcast_group or feed.title or "Unknown Podcast")
-    else:
-        folder_raw = feed.podcast_group or feed.title or "Unknown Podcast"
 
     primary_id = feed.primary_feed_id or feed.id
     grp_ids = get_group_feed_ids(db, primary_id)
@@ -1239,7 +1255,7 @@ def _get_feed_filename_settings(feed: Feed, db: Session, overrides: Optional[dic
         "_build_file_path": _build_file_path,
         "_expected_basename": build_expected_basename,
         "_sanitize_filename": _sanitize_filename,
-        "folder_name":  _sanitize_filename(folder_raw),
+        "folder_name":  folder_raw,     # already sanitised by get_podcast_folder
         "base_dir":     base_dir,
         "date_prefix":  date_prefix,
         "ep_num_pfx":   ep_num_pfx,
@@ -1376,7 +1392,7 @@ class ScanResult:
 def _scan_directory(feed: Feed, directory: str, db: Session,
                     filename_format: Optional[str], progress: Optional[dict] = None) -> ScanResult:
     fmt_re = _compile_filename_format(filename_format) if filename_format else None
-    audio_files = _collect_audio_files(directory)
+    audio_files = _collect_audio_files(directory, db)
     total = len(audio_files)
     if progress is not None:
         progress.update({"phase": "scanning", "current": 0, "total": total,
@@ -1740,20 +1756,28 @@ def _copy_into_place(ep: Episode, audio_path: str, feed: Feed, db: Session,
     Raises on copy failure unless *fallback_in_place* (legacy import) is set."""
     target = _build_target_path(ep, feed, audio_path, db, fs=fs)
     if os.path.normpath(target) == os.path.normpath(audio_path):
+        from app.paths import assert_within_owner_root
+        assert_within_owner_root(audio_path, feed, db)   # "already in place" must really be the owner's
         return audio_path
     try:
-        if not os.path.exists(target):
+        if not os.path.lexists(target):
+            from app.paths import assert_within_owner_root
+            assert_within_owner_root(os.path.dirname(target), feed, db)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copy2(audio_path, target)
             xml_src = audio_path + ".xml"
-            if os.path.exists(xml_src):
+            if os.path.isfile(xml_src) and not os.path.islink(xml_src):
                 try:
                     shutil.copy2(xml_src, target + ".xml")
                 except OSError:
                     pass
         return target
     except Exception as cp_err:
-        if fallback_in_place:
+        from app.paths import file_belongs_to
+        if fallback_in_place and file_belongs_to(audio_path, feed, db):
+            # Only a source already inside the owner's own folder may be
+            # linked in place; anything else would leave the row pointing at
+            # a path the owner must never delete or serve.
             log.warning("Copy to managed folder failed for %s: %s (linking in-place)", audio_path, cp_err)
             return audio_path
         raise

@@ -23,6 +23,7 @@
       <a class="nav-link" href="index.html">Home</a>
       <a class="nav-link active" href="install.html">Install</a>
       <a class="nav-link" href="android.html">Android</a>
+      <a class="nav-link" href="users.html">Users</a>
       <a class="nav-link" href="screenshots.html">Screenshots</a>
       <a class="nav-link" href="privacy.html">Privacy</a>
       <a class="nav-link nav-link-mobile-only" href="https://github.com/CastCharm/castcharm" target="_blank" rel="noopener">GitHub ↗</a>
@@ -74,7 +75,7 @@
       <h2>First run</h2>
       <p>The wizard walks you through six short steps. You can change any of these later in Settings.</p>
       <ol>
-        <li><strong>Login</strong> — pick a username and password, or skip this step to leave your instance open.</li>
+        <li><strong>Admin account</strong> — pick a username and password for the account that manages the server (it can <a href="users.html">add other people</a> later), or skip this step to leave your instance open.</li>
         <li><strong>Theme</strong> — pick a colour scheme.</li>
         <li><strong>Timezone</strong> — used for date-prefixed filenames and year-based folders.</li>
         <li><strong>Downloads folder</strong> — where inside the container to save audio files. This maps to <code>DOWNLOAD_PATH</code> on the host.</li>
@@ -165,7 +166,17 @@
           <tr>
             <td>CASTCHARM_TRUSTED_PROXIES</td>
             <td><em>(empty)</em></td>
-            <td>Comma-separated list of IP addresses that are allowed to tell CastCharm the "real" client IP via the <code>X-Forwarded-For</code> header. The loopback address (<code>127.0.0.1</code>) is trusted by default, so a proxy on the same host needs no change. If your proxy runs in its own container (Traefik, nginx in Docker), add its container IP here — otherwise the login rate-limit will lump every failed attempt together under the proxy's address.</td>
+            <td>Comma-separated IP addresses or ranges (<code>172.18.0.5</code>, <code>172.16.0.0/12</code>) that are allowed to tell CastCharm the "real" client IP via the <code>X-Forwarded-For</code> header. Only loopback (<code>127.0.0.1</code>, <code>::1</code>) is trusted by default. See <a href="#reverse-proxy">Running behind a reverse proxy</a>.</td>
+          </tr>
+          <tr>
+            <td>CASTCHARM_MAX_DOWNLOAD_MB</td>
+            <td>4096</td>
+            <td>Largest single episode file the server will download, in MB.</td>
+          </tr>
+          <tr>
+            <td>CASTCHARM_MIN_FREE_MB</td>
+            <td>1024</td>
+            <td>Downloads stop when the download disk would drop below this much free space, in MB.</td>
           </tr>
           <tr>
             <td>APP_VERSION</td>
@@ -180,9 +191,9 @@
       <p>The <code>DATABASE_URL</code>, <code>DEFAULT_DOWNLOAD_PATH</code>, and <code>CLEAN_RSS_PATH</code> variables inside the container are set automatically by the compose file and do not normally need to be changed.</p>
 
       <!-- Reverse proxy -->
-      <h2>Running behind a reverse proxy</h2>
-      <p>CastCharm works behind nginx, Caddy, Traefik, or any other reverse proxy. If your proxy runs on the same host as CastCharm (the usual setup), no configuration is needed — just point it at the container and go.</p>
-      <p>If your proxy runs in a <em>separate container</em> and you want the login rate-limit to see the real client IP instead of the proxy's, set <code>CASTCHARM_TRUSTED_PROXIES</code> to the proxy's container IP. See the Advanced options above.</p>
+      <h2 id="reverse-proxy">Running behind a reverse proxy</h2>
+      <p>CastCharm works behind nginx, Caddy, Traefik, or any other reverse proxy. It only believes the <code>X-Forwarded-For</code> header from addresses you trust, so nobody can pretend to be someone else to dodge the login rate-limit.</p>
+      <p>From inside the container, a proxy usually doesn't connect from <code>127.0.0.1</code>: a proxy in another container connects from its container IP, and one on the Docker host from the Docker network's gateway (often <code>172.17.0.1</code>). If CastCharm sees a forwarded request from an address it doesn't trust, it logs that address once (“Ignoring X-Forwarded-For from …”). Put it in <code>CASTCHARM_TRUSTED_PROXIES</code>, or the whole Docker range with <code>172.16.0.0/12</code>. Until you do, everything still works; the login rate-limit just counts all failed attempts under the proxy's address.</p>
 
       <h3>Caddy example</h3>
       <div class="code-card">
@@ -225,7 +236,7 @@
         <li>Click <strong>Generate new key</strong> and give it a name (e.g. "Phone" or "Backup script").</li>
         <li>Copy the key that appears — it's only shown once.</li>
       </ol>
-      <p>The Android app handles all of this for you: log in once with your username and password, and the app generates and stores its own key automatically.</p>
+      <p>The Android app handles all of this for you: log in once with your username and password, and the app generates and stores its own key automatically. On a server with several accounts, each person generates their own keys; an admin decides per account whether that is allowed.</p>
 
       <h3>Managing keys</h3>
       <p>The keys list in Settings shows when each key was last used. You can:</p>
@@ -363,6 +374,7 @@
     <div class="footer-links">
       <a href="index.html">Home</a>
       <a href="android.html">Android</a>
+      <a href="users.html">Users &amp; sharing</a>
       <a href="privacy.html">Privacy Policy</a>
       <a href="https://github.com/CastCharm/castcharm" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/CastCharm/castcharm/issues" target="_blank" rel="noopener">Issues</a>

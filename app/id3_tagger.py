@@ -1,19 +1,16 @@
 """Write ID3 tags to downloaded audio files using mutagen."""
-import io
 import logging
 import os
-import urllib.request
-from datetime import datetime
-from typing import Any, Optional
+from typing import Optional
 
 from mutagen.id3 import (
     ID3, ID3NoHeaderError,
     APIC, COMM, TALB, TDRC, TCON, TENC, TIT2, TIT3, TPOS, TPUB, TPE1, TRCK,
 )
-from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.oggvorbis import OggVorbis
 from mutagen.flac import FLAC
+from app.paths import open_for_writing
 
 log = logging.getLogger(__name__)
 
@@ -51,14 +48,14 @@ def _resolve_field(source: str, episode_data: dict, feed_data: dict) -> Optional
     return str(val)
 
 
-def _fetch_image_bytes(url: str) -> Optional[bytes]:
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "CastCharm/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.read()
-    except Exception as e:
-        log.warning("Could not fetch cover art from %s: %s", url, e)
-        return None
+def _fetch_image_bytes(url: str, feed_data: Optional[dict] = None) -> Optional[bytes]:
+    """Cover art goes through the guarded fetcher: http(s) only, the host rule
+    that applies to this podcast (``feed_data["_allow_private"]``, set by the
+    downloader; public-only when absent), a size cap, and the bytes must be a
+    real image."""
+    from app.netfetch import fetch_image_bytes
+    allow_private = bool((feed_data or {}).get("_allow_private", False))
+    return fetch_image_bytes(url, allow_private=allow_private)
 
 
 def _guess_image_mime(url: str) -> str:
@@ -116,7 +113,7 @@ def _write_mp3_tags(file_path, mapping, episode_data, feed_data):
         if tag == "APIC":
             img_url = _resolve_image_url(source, episode_data, feed_data)
             if img_url:
-                img_bytes = _fetch_image_bytes(img_url)
+                img_bytes = _fetch_image_bytes(img_url, feed_data)
                 if img_bytes:
                     audio["APIC"] = APIC(
                         encoding=3,
@@ -170,7 +167,7 @@ def _write_mp4_tags(file_path, mapping, episode_data, feed_data):
         if tag == "APIC":
             img_url = _resolve_image_url(source, episode_data, feed_data)
             if img_url:
-                img_bytes = _fetch_image_bytes(img_url)
+                img_bytes = _fetch_image_bytes(img_url, feed_data)
                 if img_bytes:
                     fmt = MP4Cover.FORMAT_PNG if "png" in img_url.lower() else MP4Cover.FORMAT_JPEG
                     tags["covr"] = [MP4Cover(img_bytes, imageformat=fmt)]
@@ -279,7 +276,7 @@ def extract_embedded_cover(file_path: str, dest_path: str) -> bool:
                 if key.startswith("APIC"):
                     apic = tags[key]
                     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                    with open(dest_path, "wb") as f:
+                    with open_for_writing(dest_path, "wb") as f:
                         f.write(apic.data)
                     return True
         elif ext in (".m4a", ".m4b", ".mp4", ".aac"):
@@ -287,14 +284,14 @@ def extract_embedded_cover(file_path: str, dest_path: str) -> bool:
             covers = (audio.tags or {}).get("covr", [])
             if covers:
                 os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                with open(dest_path, "wb") as f:
+                with open_for_writing(dest_path, "wb") as f:
                     f.write(bytes(covers[0]))
                 return True
         elif ext == ".flac":
             audio = FLAC(file_path)
             if audio.pictures:
                 os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                with open(dest_path, "wb") as f:
+                with open_for_writing(dest_path, "wb") as f:
                     f.write(audio.pictures[0].data)
                 return True
     except Exception as e:
@@ -313,6 +310,11 @@ def write_id3_tags_direct(file_path: str, tags: dict[str, str]) -> None:
     episode_data: dict[str, str] = {}
     mapping: dict[str, str] = {}
     for tag, value in (tags or {}).items():
+        if tag == "APIC":
+            # Cover art is never a free string here: a URL in this dict would
+            # be fetched by the server on the editor's behalf. Art comes from
+            # the feed's own artwork via the normal mapping, or from an upload.
+            continue
         safe_key = f"_d_{tag}"
         episode_data[safe_key] = value
         mapping[tag] = f"episode.{safe_key}"

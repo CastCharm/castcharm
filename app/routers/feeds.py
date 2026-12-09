@@ -13,7 +13,13 @@ from sqlalchemy import func, text, bindparam
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Feed, Episode, GlobalSettings
+from app.models import Feed, Episode, FeedShare, GlobalSettings, EpisodeUserState, User
+from app.users import effective_settings, has_permission, CurrentUser
+from app.user_state import apply_state, join_state, load_states, user_state
+from app.access import (
+    FeedAccess, access_for_feed, accessible_primary_feeds, accessible_primary_ids,
+    feed_access, require_owner,
+)
 from app.limits import MAX_IDS_IN_URL, MAX_INDEX_IDS, MAX_PAGE_SIZE
 from app.utils import get_group_feed_ids
 from app.schemas import (
@@ -23,6 +29,7 @@ from app.schemas import (
 )
 from app.rss_parser import fetch_feed_metadata, sync_feed_episodes, resolve_feed_url, preview_xml_collisions
 from pydantic import BaseModel as _BaseModel
+from app.paths import open_for_writing
 
 _FIELD_LABELS = {
     "episode.title": "Episode Title",
@@ -42,7 +49,35 @@ _FIELD_LABELS = {
 router = APIRouter(prefix="/api/feeds", tags=["feeds"])
 
 # Temporary XML files staged for collision-reviewed import: temp_id → file path
-_pending_xml_imports: dict[str, str] = {}
+# temp_id -> (tmp path, user id, feed id, created monotonic). One live preview
+# per (user, feed): a new one replaces the old; anything older than the TTL is
+# swept on the next preview, so an abandoned review never pins a temp file.
+_pending_xml_imports: dict[str, tuple[str, int, int, float]] = {}
+_PENDING_XML_TTL = 15 * 60
+
+
+def _drop_pending_xml(temp_id: str) -> None:
+    entry = _pending_xml_imports.pop(temp_id, None)
+    if entry:
+        try:
+            os.unlink(entry[0])
+        except Exception:
+            pass
+
+
+def _drop_pending_xml_path(path: str) -> None:
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+
+
+def _sweep_pending_xml(user_id: int, feed_id: int) -> None:
+    import time as _time
+    now = _time.monotonic()
+    for tid, (_path, uid, fid, created) in list(_pending_xml_imports.items()):
+        if now - created > _PENDING_XML_TTL or (uid == user_id and fid == feed_id):
+            _drop_pending_xml(tid)
 
 
 class _CommitXmlBody(_BaseModel):
@@ -50,32 +85,35 @@ class _CommitXmlBody(_BaseModel):
     resolutions: dict = {}
 
 
-def _bulk_episode_counts(feed_ids: list[int], db: Session) -> dict[int, dict]:
+def _bulk_episode_counts(feed_ids: list[int], db: Session, user_id: int) -> dict[int, dict]:
     """Single aggregation query returning all episode counts for a set of feed IDs.
 
     Replaces the 9 individual COUNT queries that _feed_out previously issued per
     feed. Groups by feed_id so the caller can aggregate across primary + subs.
+    The played/position columns come from the caller's own rows in
+    episode_user_state (LEFT JOIN: no row means never played).
     """
     if not feed_ids:
         return {}
     stmt = text("""
         SELECT
-            feed_id,
-            COUNT(CASE WHEN hidden = 0                                                        THEN 1 END) AS episode_count,
-            COUNT(CASE WHEN status = 'downloaded'           AND hidden = 0                    THEN 1 END) AS downloaded_count,
-            COUNT(CASE WHEN status IN ('pending','failed')  AND hidden = 0 AND enclosure_url IS NOT NULL                    THEN 1 END) AS available_count,
-            COUNT(CASE WHEN status IN ('pending','failed')  AND hidden = 0 AND enclosure_url IS NOT NULL AND played = 0
-                            AND (play_position_seconds IS NULL OR play_position_seconds = 0)  THEN 1 END) AS unplayed_available_count,
-            COUNT(CASE WHEN status = 'skipped'                                                THEN 1 END) AS skipped_count,
-            COUNT(CASE WHEN hidden = 1                                                        THEN 1 END) AS hidden_count,
-            COUNT(CASE WHEN status = 'downloaded'           AND hidden = 0 AND played = 0     THEN 1 END) AS unplayed_count,
-            COUNT(CASE WHEN filename_outdated = 1 OR id3_tags_outdated = 1                    THEN 1 END) AS needs_rename_count,
-            MAX  (CASE WHEN status = 'downloaded' THEN download_date END)                               AS last_download_at
-        FROM episodes
-        WHERE feed_id IN :ids
-        GROUP BY feed_id
+            e.feed_id,
+            COUNT(CASE WHEN e.hidden = 0                                                          THEN 1 END) AS episode_count,
+            COUNT(CASE WHEN e.status = 'downloaded'           AND e.hidden = 0                    THEN 1 END) AS downloaded_count,
+            COUNT(CASE WHEN e.status IN ('pending','failed')  AND e.hidden = 0 AND e.enclosure_url IS NOT NULL                    THEN 1 END) AS available_count,
+            COUNT(CASE WHEN e.status IN ('pending','failed')  AND e.hidden = 0 AND e.enclosure_url IS NOT NULL
+                            AND COALESCE(s.played, 0) = 0 AND COALESCE(s.play_position_seconds, 0) = 0  THEN 1 END) AS unplayed_available_count,
+            COUNT(CASE WHEN e.status = 'skipped'                                                  THEN 1 END) AS skipped_count,
+            COUNT(CASE WHEN e.hidden = 1                                                          THEN 1 END) AS hidden_count,
+            COUNT(CASE WHEN e.status = 'downloaded'           AND e.hidden = 0 AND COALESCE(s.played, 0) = 0 THEN 1 END) AS unplayed_count,
+            COUNT(CASE WHEN e.filename_outdated = 1 OR e.id3_tags_outdated = 1                    THEN 1 END) AS needs_rename_count,
+            MAX  (CASE WHEN e.status = 'downloaded' THEN e.download_date END)                               AS last_download_at
+        FROM episodes e
+        LEFT JOIN episode_user_state s ON s.episode_id = e.id AND s.user_id = :uid
+        WHERE e.feed_id IN :ids
+        GROUP BY e.feed_id
     """).bindparams(bindparam("ids", expanding=True))
-    rows = db.execute(stmt, {"ids": feed_ids}).fetchall()
+    rows = db.execute(stmt, {"ids": feed_ids, "uid": user_id}).fetchall()
     return {
         row.feed_id: {
             "episode_count":            row.episode_count            or 0,
@@ -205,20 +243,45 @@ def invalidate_cover_cache(folder: str | None = None) -> None:
     _FEED_COVER_URL_CACHE.clear()
 
 
-def _feed_out(feed: Feed, db: Session, counts: dict | None = None) -> FeedOut:
+def _feed_out(feed: Feed, db: Session, user: User, counts: dict | None = None,
+              access: FeedAccess | None = None) -> FeedOut:
+    if access is None:
+        access = access_for_feed(db, user, feed)
+    single = counts is None          # the feed page, as opposed to a list row
     if counts is None:
         # Single-feed path: run individual queries (add_feed, get_feed, etc.)
-        from sqlalchemy import or_
         sub_ids = [
             row[0]
             for row in db.query(Feed.id).filter(Feed.primary_feed_id == feed.id).all()
         ]
-        raw = _bulk_episode_counts([feed.id] + sub_ids, db)
+        raw = _bulk_episode_counts([feed.id] + sub_ids, db, user.id)
         counts = _merge_counts(feed.id, sub_ids, raw)
 
     data = FeedOut.model_validate(feed)
+    data.owner_id = access.owner_id
+    data.is_owner = access.is_owner
+    data.permissions = access.permissions
+    owner = db.get(User, access.owner_id)
+    data.owner_username = owner.username if owner else None
+    if access.is_owner and single:
+        # Single-feed path (the feed page): the owner sees who it is shared with.
+        from app.routers.shares import shares_for_feed
+        data.shared_with = [sh.model_dump() for sh in shares_for_feed(db, access.primary.id)]
+    if not access.is_owner:
+        # A sharee listens; they do not learn the subscription URL (paid feeds
+        # carry a token in it) or where the owner keeps their files.
+        from urllib.parse import urlsplit
+        parts = urlsplit(feed.url or "")
+        if parts.scheme in ("http", "https") and parts.hostname:
+            # hostname, not netloc: netloc would carry user:password@.
+            port = f":{parts.port}" if parts.port else ""
+            data.url = f"{parts.scheme}://{parts.hostname}{port}/"
+        else:
+            data.url = "shared:"
+        data.download_path = None
+        data.last_error = None      # fetch errors quote the full URL
     from app.routers.player import effective_play_order
-    data.play_order = effective_play_order(feed, db)
+    data.play_order = effective_play_order(feed, db, user)
     data.episode_count            = counts["episode_count"]
     data.downloaded_count         = counts["downloaded_count"]
     data.available_count          = counts["available_count"]
@@ -240,7 +303,7 @@ def _feed_out(feed: Feed, db: Session, counts: dict | None = None) -> FeedOut:
     try:
         from app.downloader import get_podcast_folder
         folder = get_podcast_folder(feed, db)
-        data.podcast_folder = folder
+        data.podcast_folder = folder if access.is_owner else None
         data.image_url = feed_cover_url(feed, db)
         if not feed.custom_image_url:
             _, user_owned = _local_cover_state(folder)
@@ -252,24 +315,26 @@ def _feed_out(feed: Feed, db: Session, counts: dict | None = None) -> FeedOut:
     return data
 
 
-def _check_title_conflict(title: str, db: Session, exclude_id: int | None = None) -> Feed | None:
-    """Return an existing primary feed whose sanitized folder name matches *title*, or None."""
-    from app.downloader import _sanitize_filename
-    target = _sanitize_filename(title).lower()
-    if not target:
-        return None
-    feeds = db.query(Feed).filter(Feed.primary_feed_id.is_(None))
+def _check_title_conflict(title: str, db: Session, owner_id: int, exclude_id: int | None = None) -> Feed | None:
+    """Return an existing primary feed OF THIS OWNER whose sanitized folder name
+    matches *title*, or None. Two accounts may each have a podcast by the same
+    name: their folders are in different sandboxes."""
+    # Compared the way the folder is actually named, so "..." and "Unknown
+    # Podcast" (both of which file under the fallback name) clash too.
+    from app.paths import safe_folder_name
+    target = (safe_folder_name(title) or "Unknown Podcast").lower()
+    feeds = db.query(Feed).filter(Feed.primary_feed_id.is_(None), Feed.owner_id == owner_id)
     if exclude_id is not None:
         feeds = feeds.filter(Feed.id != exclude_id)
     for f in feeds:
-        existing = _sanitize_filename(f.podcast_group or f.title or "").lower()
-        if existing and existing == target:
+        existing = (safe_folder_name(f.podcast_group or f.title or "") or "Unknown Podcast").lower()
+        if existing == target:
             return f
     return None
 
 
 def _existing_folder_conflict(
-    title: str, db: Session, feed: Feed | None = None
+    title: str, db: Session, owner: User, feed: Feed | None = None
 ) -> tuple[str, int] | None:
     """Return (path, file_count) when a download folder for *title* already has files.
 
@@ -281,21 +346,20 @@ def _existing_folder_conflict(
     Empty directories are ignored: nothing can be inherited from them, so prompting
     would be noise.
     """
-    from app.downloader import sanitize_filename
+    from app.paths import owner_root_for, user_root, safe_folder_name, USERS_DIRNAME
 
-    folder_name = sanitize_filename(title)
+    # The same name the folder will really get; a title that cannot name a
+    # folder ("..", ".") is refused elsewhere and must never be walked here.
+    folder_name = safe_folder_name(title)
     if not folder_name:
         return None
+    if owner.storage_root == "" and folder_name.lower() == USERS_DIRNAME:
+        folder_name = f"{folder_name} (podcast)"
 
-    # Honour a per-feed download_path override; otherwise the global setting. Without
-    # this, a feed filed under a custom directory would be checked against the wrong
-    # place — reporting a phantom clash, or missing a real one.
-    gs = db.query(GlobalSettings).first()
-    base_dir = (
-        (feed.download_path if feed else None)
-        or (gs.download_path if gs else None)
-        or "/downloads"
-    )
+    # The owner's sandbox (honouring an admin feed's download_path override).
+    # Without this, a feed filed under a custom directory would be checked
+    # against the wrong place — reporting a phantom clash, or missing a real one.
+    base_dir = owner_root_for(feed, db) if feed is not None else user_root(owner, db.query(GlobalSettings).first())
     path = os.path.join(base_dir, folder_name)
     if not os.path.isdir(path):
         return None
@@ -309,8 +373,8 @@ def _existing_folder_conflict(
 
 
 @router.get("", response_model=list[FeedOut])
-def list_feeds(db: Session = Depends(get_db)):
-    feeds = db.query(Feed).filter(Feed.primary_feed_id.is_(None)).order_by(Feed.title).all()
+def list_feeds(user: CurrentUser, db: Session = Depends(get_db)):
+    feeds = accessible_primary_feeds(db, user)
     if not feeds:
         return []
 
@@ -327,29 +391,30 @@ def list_feeds(db: Session = Depends(get_db)):
     all_feed_ids = primary_ids + [sid for subs in subs_by_primary.values() for sid in subs]
 
     # Query 3: all episode counts for all feeds in one aggregation query
-    raw_counts = _bulk_episode_counts(all_feed_ids, db)
+    raw_counts = _bulk_episode_counts(all_feed_ids, db, user.id)
 
     return [
-        _feed_out(f, db, counts=_merge_counts(f.id, subs_by_primary.get(f.id, []), raw_counts))
+        _feed_out(f, db, user, counts=_merge_counts(f.id, subs_by_primary.get(f.id, []), raw_counts),
+                  access=access_for_feed(db, user, f))
         for f in feeds
     ]
 
 
 @router.post("", response_model=FeedOut, status_code=201)
-def add_feed(body: FeedCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def add_feed(body: FeedCreate, background_tasks: BackgroundTasks, user: CurrentUser, db: Session = Depends(get_db)):
     resolved_url = resolve_feed_url(body.url)
 
-    existing = db.query(Feed).filter(Feed.url == resolved_url).first()
+    existing = db.query(Feed).filter(Feed.url == resolved_url, Feed.owner_id == user.id).first()
     if existing:
         raise HTTPException(status_code=409, detail="Feed with this URL already exists")
 
-    feed = Feed(url=resolved_url, download_all_on_first_sync=body.download_all)
+    feed = Feed(owner_id=user.id, url=resolved_url, download_all_on_first_sync=body.download_all)
     db.add(feed)
     db.flush()  # get id before commit
 
     # Fetch metadata synchronously so we can return a useful response
     try:
-        metadata = fetch_feed_metadata(resolved_url)
+        metadata = fetch_feed_metadata(resolved_url, allow_private=(user.role == "admin"))
         feed.title = metadata.get("title")
         feed.description = metadata.get("description")
         feed.image_url = metadata.get("image_url")
@@ -363,8 +428,11 @@ def add_feed(body: FeedCreate, background_tasks: BackgroundTasks, db: Session = 
     # Check for folder-name conflict.  title_override sets podcast_group so the
     # folder uses the user-supplied name rather than the RSS-supplied title.
     folder_name = body.title_override.strip() if body.title_override else feed.title
+    if body.title_override:
+        from app.paths import validate_podcast_title
+        validate_podcast_title(body.title_override)
     if folder_name:
-        conflict = _check_title_conflict(folder_name, db, exclude_id=feed.id)
+        conflict = _check_title_conflict(folder_name, db, user.id, exclude_id=feed.id)
         if conflict:
             db.rollback()
             raise HTTPException(
@@ -378,7 +446,7 @@ def add_feed(body: FeedCreate, background_tasks: BackgroundTasks, db: Session = 
         # conflict_title is included so existing clients route this into the same
         # "pick another name" flow they already use for the conflict above.
         if not body.allow_existing_folder:
-            existing_folder = _existing_folder_conflict(folder_name, db)
+            existing_folder = _existing_folder_conflict(folder_name, db, user)
             if existing_folder:
                 path, file_count = existing_folder
                 db.rollback()
@@ -410,18 +478,19 @@ def add_feed(body: FeedCreate, background_tasks: BackgroundTasks, db: Session = 
     # Sync episodes in background
     background_tasks.add_task(_bg_sync, feed.id)
 
-    return _feed_out(feed, db)
+    return _feed_out(feed, db, user)
 
 
 @router.post("/manual")
-def add_manual_feed(body: ManualFeedCreate, db: Session = Depends(get_db)):
+def add_manual_feed(body: ManualFeedCreate, user: CurrentUser, db: Session = Depends(get_db)):
     """Create a feed entry without an RSS URL (e.g. for defunct/offline podcasts)."""
     import uuid
-    title = body.title.strip()
+    from app.paths import validate_podcast_title
+    title = validate_podcast_title(body.title.strip())
     # Same folder guard as add_feed: a manual podcast is filed by title too, so it can
     # land on a directory left behind by one that was removed.
     if not body.allow_existing_folder:
-        existing_folder = _existing_folder_conflict(title, db)
+        existing_folder = _existing_folder_conflict(title, db, user)
         if existing_folder:
             path, file_count = existing_folder
             raise HTTPException(
@@ -438,28 +507,29 @@ def add_manual_feed(body: ManualFeedCreate, db: Session = Depends(get_db)):
                     "file_count": file_count,
                 },
             )
-    conflict = _check_title_conflict(title, db)
+    conflict = _check_title_conflict(title, db, user.id)
     if conflict:
         raise HTTPException(
             status_code=409,
             detail={"message": "A podcast with this name already exists.", "conflict_title": title},
         )
     synthetic_url = f"manual:{uuid.uuid4().hex[:16]}"
-    feed = Feed(url=synthetic_url, title=title, active=False,
+    feed = Feed(owner_id=user.id, url=synthetic_url, title=title, active=False,
                 initial_sync_complete=True)
     db.add(feed)
     db.commit()
     db.refresh(feed)
     log.info("Manual feed created: %s", title)
-    return _feed_out(feed, db)
+    return _feed_out(feed, db, user)
 
 
 @router.get("/opml")
-def export_opml_early(db: Session = Depends(get_db)):
-    """Export all primary feeds as an OPML file."""
+def export_opml_early(user: CurrentUser, db: Session = Depends(get_db)):
+    """Export the caller's own primary feeds as an OPML file (a sharee does not
+    hold the subscription, and never sees its URL)."""
     from fastapi.responses import Response
     from datetime import date
-    feeds = db.query(Feed).filter(Feed.primary_feed_id.is_(None), Feed.active.is_(True)).order_by(Feed.title).all()
+    feeds = db.query(Feed).filter(Feed.primary_feed_id.is_(None), Feed.owner_id == user.id, Feed.active.is_(True)).order_by(Feed.title).all()
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<opml version="2.0">',
@@ -481,30 +551,56 @@ def export_opml_early(db: Session = Depends(get_db)):
 
 
 @router.get("/{feed_id}", response_model=FeedOut)
-def get_feed(feed_id: int, db: Session = Depends(get_db)):
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
-    out = _feed_out(feed, db)
+def get_feed(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    access = feed_access(db, user, feed_id)
+    feed = access.feed
+    out = _feed_out(feed, db, user, access=access)
     if out.play_order == "oldest":
         from app.routers.player import next_up_for_feed
+        from app.schemas import NextUpOut
         try:
-            out.next_up = next_up_for_feed(feed.id, db)
+            nu = next_up_for_feed(feed.id, db, user)
+            out.next_up = NextUpOut(**nu) if nu else None
         except Exception:
             out.next_up = None
     return out
 
 
 @router.put("/{feed_id}", response_model=FeedOut)
-def update_feed(feed_id: int, body: FeedUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+def update_feed(feed_id: int, body: FeedUpdate, background_tasks: BackgroundTasks,
+        user: CurrentUser, db: Session = Depends(get_db)):
+    access = feed_access(db, user, feed_id)
+    feed = access.feed
 
     updates = body.model_dump(exclude_unset=True)
     # Not a column on Feed — must come out before the setattr loop below, which would
     # otherwise try to assign it to the model.
     allow_existing_folder = bool(updates.pop("allow_existing_folder", False))
+
+    # Which fields need which permission. Rejected as a whole, naming the
+    # field, so a sharee never gets half a request applied.
+    _OWNER_ONLY = {"url", "download_path"}
+    _METADATA = {"title", "custom_image_url", "episode_number_start"}
+    # Cleanup settings delete files, so they sit with the files flag.
+    _FILES = {"autoclean_enabled", "autoclean_mode", "autoclean_exclude", "keep_latest", "keep_unplayed"}
+    for field in updates:
+        if field in _OWNER_ONLY:
+            require_owner(access, f"change {field}")
+        elif field in _METADATA:
+            if not access.has("can_edit_metadata"):
+                raise HTTPException(status_code=403, detail=f"You don't have permission to edit details ({field}) on this podcast")
+        elif field in _FILES:
+            if not access.has("can_manage_files"):
+                raise HTTPException(status_code=403, detail=f"You don't have permission to manage files ({field}) on this podcast")
+        elif not access.has("can_manage_feed"):
+            raise HTTPException(status_code=403, detail=f"You don't have permission to change settings ({field}) on this podcast")
+    from app.access import assert_url_allowed
+    assert_url_allowed(updates.get("custom_image_url"), "custom_image_url")   # fetched public-only
+    if "download_path" in updates and updates["download_path"]:
+        # An absolute server path is a way out of the sandbox: admins only,
+        # and never inside another account's folder.
+        from app.paths import validate_download_path_override
+        updates["download_path"] = validate_download_path_override(updates["download_path"], user, db)
 
     url_changed = False
     if "url" in updates and updates["url"]:
@@ -527,13 +623,16 @@ def update_feed(feed_id: int, body: FeedUpdate, background_tasks: BackgroundTask
 
         new_folder_name = (updates["podcast_group"] or feed.title or "").strip()
         current_folder_name = (feed.podcast_group or feed.title or "").strip()
+        if updates["podcast_group"]:
+            from app.paths import validate_podcast_title
+            validate_podcast_title(updates["podcast_group"])
         moved = (
             sanitize_filename(new_folder_name).lower()
             != sanitize_filename(current_folder_name).lower()
         )
 
         if new_folder_name and moved:
-            conflict = _check_title_conflict(new_folder_name, db, exclude_id=feed.id)
+            conflict = _check_title_conflict(new_folder_name, db, access.owner_id, exclude_id=feed.id)
             if conflict:
                 raise HTTPException(
                     status_code=409,
@@ -544,24 +643,23 @@ def update_feed(feed_id: int, body: FeedUpdate, background_tasks: BackgroundTask
                 )
 
             if not allow_existing_folder:
-                existing_folder = _existing_folder_conflict(new_folder_name, db, feed)
+                existing_folder = _existing_folder_conflict(new_folder_name, db, db.get(User, access.owner_id), feed)
                 if existing_folder:
                     path, file_count = existing_folder
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "message": (
-                                f'A folder named "{new_folder_name}" already exists and contains '
-                                f'{file_count} file{"" if file_count == 1 else "s"}. Renaming this '
-                                "podcast into it would mix the two together — existing files are "
-                                "not moved. Choose a different name, or use this folder anyway."
-                            ),
-                            "conflict_title": new_folder_name,
-                            "folder_conflict": True,
-                            "folder_path": path,
-                            "file_count": file_count,
-                        },
-                    )
+                    detail = {
+                        "message": (
+                            f'A folder named "{new_folder_name}" already exists and contains '
+                            f'{file_count} file{"" if file_count == 1 else "s"}. Renaming this '
+                            "podcast into it would mix the two together — existing files are "
+                            "not moved. Choose a different name, or use this folder anyway."
+                        ),
+                        "conflict_title": new_folder_name,
+                        "folder_conflict": True,
+                        "file_count": file_count,
+                    }
+                    if access.is_owner:
+                        detail["folder_path"] = path      # the owner's own path; not a sharee's to see
+                    raise HTTPException(status_code=409, detail=detail)
 
     # Handle title rename: pin podcast_group to preserve folder path
     title_changed = False
@@ -626,22 +724,39 @@ def update_feed(feed_id: int, body: FeedUpdate, background_tasks: BackgroundTask
         mark_sync_queued(feed_id)
         background_tasks.add_task(_bg_sync, feed_id)
 
-    return _feed_out(feed, db)
+    return _feed_out(feed, db, user)
 
 
 @router.delete("/{feed_id}", status_code=204)
-def delete_feed(feed_id: int, delete_files: bool = False, force: bool = False, db: Session = Depends(get_db)):
+def delete_feed(feed_id: int,
+        user: CurrentUser, delete_files: bool = False, force: bool = False, db: Session = Depends(get_db)):
     import os
-    import shutil
     from sqlalchemy import text
+    from app.sharing import purge_user_feed_state
 
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    access = feed_access(db, user, feed_id)
+    feed = access.feed
+    all_ids = get_group_feed_ids(db, feed_id)
+
+    if not access.is_owner:
+        # "Remove from my library": the share goes, the owner's podcast and
+        # files stay. delete_files/force mean nothing to someone who owns none.
+        from app.models import FeedShare
+        purge_user_feed_state(db, user.id, get_group_feed_ids(db, access.primary.id))
+        db.query(FeedShare).filter(FeedShare.feed_id == access.primary.id, FeedShare.user_id == user.id).delete()
+        db.commit()
+        log.info("User '%s' left shared podcast %s (id=%d)", user.username, feed.title or feed.url, feed_id)
+        return
 
     feed_label = feed.title or feed.url
     sub_feeds = db.query(Feed).filter(Feed.primary_feed_id == feed_id).all()
-    all_ids = get_group_feed_ids(db, feed_id)
+    # Import progress is kept by feed id, and SQLite reuses ids.
+    from app.importer import _import_jobs, _preview_jobs
+    _import_jobs.pop(feed_id, None)
+    _preview_jobs.pop(feed_id, None)
+    from app.models import FeedShare
+    from app.paths import file_belongs_to, remove_podcast_folder
+    sharee_ids = [uid for (uid,) in db.query(FeedShare.user_id).filter(FeedShare.feed_id == feed_id).all()]
 
     # Resolve podcast folder before we touch the DB (needs the feed record)
     podcast_folder = None
@@ -653,11 +768,16 @@ def delete_feed(feed_id: int, delete_files: bool = False, force: bool = False, d
             pass
 
     if delete_files:
+        # Only paths that are the owner's to remove: a row pointing elsewhere
+        # (a foreign sandbox, an in-place import) is reset, never unlinked.
         for ep in db.query(Episode).filter(Episode.feed_id.in_(all_ids), Episode.file_path.isnot(None)).all():
+            if not file_belongs_to(ep.file_path, feed, db):
+                log.warning("Not deleting %s for feed %d: outside the owner's folder", ep.file_path, feed_id)
+                continue
             stem = os.path.splitext(ep.file_path)[0] if ep.file_path else None
-            paths_to_remove = [ep.file_path]
+            paths_to_remove = [ep.file_path, ep.file_path + ".xml"]
             if stem:
-                paths_to_remove += [stem + ext for ext in (".xml", ".jpg", ".png", ".webp")]
+                paths_to_remove += [stem + ext for ext in (".jpg", ".png", ".webp")]
             for path in paths_to_remove:
                 if path and os.path.exists(path):
                     try:
@@ -665,25 +785,25 @@ def delete_feed(feed_id: int, delete_files: bool = False, force: bool = False, d
                     except OSError:
                         pass
 
-        # Remove app-generated non-audio files that the episode loop doesn't cover.
-        # Deliberately confined to the delete_files branch: cover.jpg is where
-        # upload_feed_cover() stores user-uploaded artwork, so it is not always
-        # something this app generated, and a delete that promised to keep the
-        # user's files must not quietly remove it.
-        if podcast_folder and os.path.isdir(podcast_folder):
-            invalidate_cover_cache()
-            for fname in ("cover.jpg", ".cover-source", "complete-feed.xml", "castcharm.json"):
-                p = os.path.join(podcast_folder, fname)
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
-
-        # Remove the entire podcast folder (user explicitly chose "delete all files")
-        if podcast_folder and os.path.isdir(podcast_folder):
+        # The podcast folder itself goes only for a PRIMARY feed (a
+        # supplementary shares its primary's folder) and only when it is
+        # strictly inside the owner's root — remove_podcast_folder refuses the
+        # root itself and anything a '..' name would have reached.
+        # Two of the owner's podcasts can land in one folder (titles that
+        # sanitise alike, an OPML import); then only this one's files go.
+        from app.downloader import get_podcast_folder as _folder_of
+        def _same_folder(other):
             try:
-                shutil.rmtree(podcast_folder)
+                return _folder_of(other, db) == podcast_folder
+            except Exception:
+                return False
+        shared_folder = any(_same_folder(o) for o in db.query(Feed).filter(
+            Feed.owner_id == feed.owner_id, Feed.primary_feed_id.is_(None), Feed.id != feed.id).all())
+        if podcast_folder and feed.primary_feed_id is None and os.path.isdir(podcast_folder) and not shared_folder:
+            invalidate_cover_cache()
+            try:
+                if not remove_podcast_folder(podcast_folder, feed, db):
+                    log.warning("Not removing folder %s for feed %d: outside the owner's root", podcast_folder, feed_id)
             except OSError as exc:
                 log.warning("Could not fully remove podcast folder %s: %s", podcast_folder, exc)
                 # Best-effort: prune any directories that are now empty (e.g. year subdirs)
@@ -694,9 +814,16 @@ def delete_feed(feed_id: int, delete_files: bool = False, force: bool = False, d
                     except OSError:
                         pass
 
+    # Every listener forgets it: playlist rows, state, player pointers. Done
+    # after the file work so a failure there leaves their state intact.
+    for uid in sharee_ids:
+        purge_user_feed_state(db, uid, all_ids)
+    db.flush()
+
     if force:
         try:
             db.rollback()
+            db.execute(text("DELETE FROM feed_shares WHERE feed_id = :id"), {"id": feed_id})
             for fid in all_ids:
                 db.execute(text("DELETE FROM episodes WHERE feed_id = :id"), {"id": fid})
             # Null FK before deleting feed rows to avoid constraint violations
@@ -730,45 +857,44 @@ def delete_feed(feed_id: int, delete_files: bool = False, force: bool = False, d
 
 
 @router.post("/refresh-all", status_code=204)
-def refresh_all_feeds(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def refresh_all_feeds(background_tasks: BackgroundTasks, user: CurrentUser, db: Session = Depends(get_db)):
     """Kick off a background sync for every active feed."""
     from app.activity import mark_sync_queued
     feed_ids = [
         row[0]
-        for row in db.query(Feed.id).filter(Feed.active.is_(True), Feed.primary_feed_id.is_(None)).all()
+        for row in db.query(Feed.id).filter(
+            Feed.active.is_(True), Feed.id.in_(accessible_primary_ids(db, user, perm="can_manage_feed"))
+        ).all()
     ]
-    log.info("Sync all triggered: %d active feeds", len(feed_ids))
+    log.info("Sync all triggered by '%s': %d active feeds", user.username, len(feed_ids))
     for fid in feed_ids:
         mark_sync_queued(fid)
         background_tasks.add_task(_bg_sync, fid)
 
 
 @router.post("/{feed_id}/refresh", response_model=FeedOut)
-def refresh_feed(feed_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+def refresh_feed(feed_id: int, background_tasks: BackgroundTasks, user: CurrentUser, db: Session = Depends(get_db)):
+    feed = feed_access(db, user, feed_id, perm="can_manage_feed").feed
     log.info("Manual sync triggered: %s (id=%d)", feed.title or feed.url, feed_id)
     from app.activity import mark_sync_queued
     mark_sync_queued(feed_id)
     background_tasks.add_task(_bg_sync, feed_id)
-    return _feed_out(feed, db)
+    return _feed_out(feed, db, user)
 
 
 @router.post("/{feed_id}/clear-error")
-def clear_feed_error(feed_id: int, db: Session = Depends(get_db)):
+def clear_feed_error(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Dismiss the last sync error for a feed without triggering a sync."""
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, perm="can_manage_feed").feed
     feed.last_error = None
     db.commit()
-    return _feed_out(feed, db)
+    return _feed_out(feed, db, user)
 
 
 @router.get("/{feed_id}/episodes", response_model=list[EpisodeOut])
 def get_feed_episodes(
     feed_id: int,
+    user: CurrentUser,
     include_hidden: bool = False,
     limit: int = Query(200, ge=1, le=MAX_PAGE_SIZE),
     offset: int = Query(0, ge=0),
@@ -784,9 +910,8 @@ def get_feed_episodes(
     filtered index — offset 50 of "unplayed" is not offset 50 of everything. Ids
     say what is actually wanted, so the two can never drift.
     """
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    access = feed_access(db, user, feed_id)
+    feed = access.feed
 
     wanted_ids: list[int] | None = None
     if ids is not None:
@@ -850,9 +975,15 @@ def get_feed_episodes(
         fid: feed_cover_url(src, db) for fid, src in feed_map.items()
     }
 
+    states = load_states(db, user.id, [ep.id for ep in episodes])
+    perms = {**access.permissions, "is_owner": access.is_owner}
+    from app.access import redact_for_sharee
     result = []
     for ep in episodes:
         out = EpisodeOut.model_validate(ep)
+        apply_state(out, states.get(ep.id))
+        out.permissions = perms
+        redact_for_sharee(out, perms)
         src = feed_map.get(ep.feed_id, feed)
         out.feed_title = src.title
         out.feed_image_url = feed_art.get(ep.feed_id)
@@ -876,6 +1007,7 @@ def get_feed_episodes(
 @router.get("/{feed_id}/episode-index")
 def get_feed_episode_index(
     feed_id: int,
+    user: CurrentUser,
     include_hidden: bool = False,
     filter: str = "all",
     order: str = "desc",
@@ -897,9 +1029,7 @@ def get_feed_episode_index(
     get_feed_episodes above — if the two ever disagree, offsets computed from this
     index address the wrong rows.
     """
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed_access(db, user, feed_id)
 
     all_feed_ids = get_group_feed_ids(db, feed_id)
 
@@ -911,10 +1041,9 @@ def get_feed_episode_index(
 
     # "downloaded" is deliberately absent: on the phone that filter means "the
     # file is on this device", which is local state the server cannot know.
-    if filter == "unplayed":
-        q = q.filter(Episode.played.is_(False))
-    elif filter == "in_progress":
-        q = q.filter(Episode.played.is_(False), Episode.play_position_seconds > 0)
+    if filter in ("unplayed", "in_progress"):
+        us = user_state(user.id)
+        q = join_state(q, us).filter(us.unplayed if filter == "unplayed" else us.in_progress)
     elif filter not in ("all", ""):
         raise HTTPException(status_code=400, detail=f"Unknown filter: {filter}")
 
@@ -944,12 +1073,10 @@ def get_feed_episode_index(
 
 
 @router.get("/{feed_id}/rss-sources", response_model=list[RSSSourceInfo])
-def get_feed_rss_sources(feed_id: int, db: Session = Depends(get_db)):
+def get_feed_rss_sources(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     from app.id3_tagger import build_episode_data, build_feed_data
 
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id).feed
 
     episode = (
         db.query(Episode)
@@ -974,10 +1101,8 @@ def get_feed_rss_sources(feed_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{feed_id}/download-all")
-def download_all_feed(feed_id: int, db: Session = Depends(get_db)):
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+def download_all_feed(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    feed = feed_access(db, user, feed_id, perm="can_download").feed
 
     all_ids = get_group_feed_ids(db, feed_id)
 
@@ -1007,22 +1132,21 @@ def download_all_feed(feed_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{feed_id}/download-unplayed")
-def download_unplayed_feed(feed_id: int, db: Session = Depends(get_db)):
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+def download_unplayed_feed(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    feed = feed_access(db, user, feed_id, perm="can_download").feed
 
     all_ids = get_group_feed_ids(db, feed_id)
 
+    us = user_state(user.id)
     episodes = (
-        db.query(Episode)
+        join_state(db.query(Episode), us)
         .filter(
             Episode.feed_id.in_(all_ids),
             Episode.status.in_(["pending", "failed"]),
             Episode.hidden.is_(False),
-            Episode.played.is_(False),
             Episode.enclosure_url.isnot(None),
-            (Episode.play_position_seconds == None) | (Episode.play_position_seconds == 0),
+            us.unplayed,
+            us.not_started,
         )
         .order_by(Episode.published_at.desc().nullslast(), Episode.id.desc())
         .all()
@@ -1042,8 +1166,9 @@ def download_unplayed_feed(feed_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{feed_id}/queue-count")
-def feed_queue_count(feed_id: int, db: Session = Depends(get_db)):
+def feed_queue_count(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Return count of queued+downloading episodes for the podcast group (primary + supplementary feeds)."""
+    feed_access(db, user, feed_id)
     all_ids = get_group_feed_ids(db, feed_id)
     count = db.query(func.count(Episode.id)).filter(
         Episode.feed_id.in_(all_ids),
@@ -1053,9 +1178,10 @@ def feed_queue_count(feed_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{feed_id}/cancel-queued")
-def cancel_feed_queued(feed_id: int, db: Session = Depends(get_db)):
+def cancel_feed_queued(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Cancel all queued and downloading episodes for this podcast group, returning them to pending."""
     from app.downloader import request_cancel
+    feed_access(db, user, feed_id, perm="can_download")
     all_ids = get_group_feed_ids(db, feed_id)
     episodes = db.query(Episode).filter(
         Episode.feed_id.in_(all_ids),
@@ -1071,12 +1197,10 @@ def cancel_feed_queued(feed_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{feed_id}/renumber")
-def renumber_feed(feed_id: int, db: Session = Depends(get_db)):
+def renumber_feed(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Clear all manual seq_number locks and recalculate episode numbers from scratch."""
     from app.routers.episodes import recalc_seq_numbers
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, perm="can_edit_metadata").feed
     primary_id = feed.primary_feed_id or feed.id
     all_ids = get_group_feed_ids(db, primary_id)
     db.query(Episode).filter(
@@ -1091,21 +1215,25 @@ def renumber_feed(feed_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{feed_id}/mark-all-played")
-def mark_all_played(feed_id: int, db: Session = Depends(get_db)):
+def mark_all_played(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     from datetime import datetime
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id).feed
     all_ids = get_group_feed_ids(db, feed_id)
+    us = user_state(user.id)
     episodes = (
-        db.query(Episode)
-        .filter(Episode.feed_id.in_(all_ids), Episode.played.is_(False))
+        join_state(db.query(Episode), us)
+        .filter(Episode.feed_id.in_(all_ids), us.unplayed)
         .all()
     )
     now = datetime.utcnow()
+    states = load_states(db, user.id, [e.id for e in episodes])
     for ep in episodes:
-        ep.played = True
-        ep.last_played_at = now
+        st = states.get(ep.id)
+        if st is None:
+            st = EpisodeUserState(user_id=user.id, episode_id=ep.id, play_position_seconds=0)
+            db.add(st)
+        st.played = True
+        st.last_played_at = now
     db.commit()
     log.info("Marked all played for: %s (id=%d) — %d episodes", feed.title or feed.url, feed_id, len(episodes))
     return {"updated": len(episodes)}
@@ -1113,12 +1241,10 @@ def mark_all_played(feed_id: int, db: Session = Depends(get_db)):
 
 @router.post("/{feed_id}/update-filenames")
 @router.post("/{feed_id}/apply-file-updates")
-def apply_file_updates(feed_id: int, db: Session = Depends(get_db)):
+def apply_file_updates(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Rename files with outdated filenames and write pending custom ID3 tags."""
     from sqlalchemy import or_
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, perm="can_manage_files").feed
 
     all_ids = get_group_feed_ids(db, feed_id)
 
@@ -1132,7 +1258,7 @@ def apply_file_updates(feed_id: int, db: Session = Depends(get_db)):
         .all()
     )
 
-    gs = db.query(GlobalSettings).first()
+    gs = effective_settings(feed, db)      # the owner's naming settings
     renamed = 0
     tagged = 0
     errors = []
@@ -1143,19 +1269,30 @@ def apply_file_updates(feed_id: int, db: Session = Depends(get_db)):
             ep.id3_tags_outdated = False
             continue
 
-        # Rename file if needed
+        # Rename file if needed — only a file that is the owner's, to a path
+        # inside the owner's folder.
         if ep.filename_outdated:
             try:
+                from app.paths import file_belongs_to
+                if not file_belongs_to(ep.file_path, feed, db):
+                    raise ValueError("file is outside the owner's folder")
                 new_path = _compute_new_filepath(ep, feed, gs, db)
+                if new_path and not file_belongs_to(new_path, feed, db):
+                    raise ValueError("target is outside the owner's folder")
                 if new_path and new_path != ep.file_path:
+                    # Two episodes that compute the same name (duplicates, a
+                    # renumber) must not rename over each other.
+                    if os.path.exists(new_path) and os.path.realpath(new_path) != os.path.realpath(ep.file_path):
+                        raise ValueError(f"target already exists: {os.path.basename(new_path)}")
                     os.makedirs(os.path.dirname(new_path), exist_ok=True)
                     os.rename(ep.file_path, new_path)
-                    # Rename XML and art sidecars if present
+                    # Rename sidecars if present: the XML sidecar is written as
+                    # <audio file>.xml, art as <stem>.jpg/.png/.webp
                     old_stem = os.path.splitext(ep.file_path)[0]
                     new_stem = os.path.splitext(new_path)[0]
-                    for sidecar_ext in (".xml", ".jpg", ".png", ".webp"):
-                        old_side = old_stem + sidecar_ext
-                        new_side = new_stem + sidecar_ext
+                    pairs = [(ep.file_path + ".xml", new_path + ".xml")]
+                    pairs += [(old_stem + e, new_stem + e) for e in (".jpg", ".png", ".webp")]
+                    for old_side, new_side in pairs:
                         if os.path.exists(old_side):
                             os.rename(old_side, new_side)
                     ep.file_path = new_path
@@ -1167,7 +1304,8 @@ def apply_file_updates(feed_id: int, db: Session = Depends(get_db)):
         # Write custom ID3 tags if needed
         if ep.id3_tags_outdated and ep.custom_id3_tags:
             file_to_tag = ep.file_path  # may have been updated by rename above
-            if file_to_tag and os.path.exists(file_to_tag):
+            from app.paths import file_belongs_to
+            if file_to_tag and os.path.exists(file_to_tag) and file_belongs_to(file_to_tag, feed, db):
                 try:
                     from app.id3_tagger import write_id3_tags_direct
                     write_id3_tags_direct(file_to_tag, ep.custom_id3_tags)
@@ -1181,45 +1319,36 @@ def apply_file_updates(feed_id: int, db: Session = Depends(get_db)):
     return {"renamed": renamed, "tagged": tagged, "errors": errors}
 
 
-def _compute_new_filepath(ep: Episode, primary_feed: Feed, gs: GlobalSettings, db: Session) -> str | None:
-    """Compute what the filepath *should* be given current settings and seq_number."""
-    import math
-    from app.downloader import _sanitize_filename, _effective
+def _compute_new_filepath(ep: Episode, primary_feed: Feed, gs, db: Session) -> str | None:
+    """What the filepath *should* be given current settings and seq_number:
+    the folder app.paths chose for the podcast, the year folder if the owner
+    organises by year (in the instance timezone, as downloads do), and the
+    same filename stem the downloader builds. No collision suffix: a rename
+    onto an existing different file is refused by the caller."""
+    from app.downloader import _effective, _local_pub_date, build_filename_stem, get_podcast_folder
+    from sqlalchemy import func as _func
 
     ep_feed = db.query(Feed).filter(Feed.id == ep.feed_id).first() or primary_feed
-    base_dir = _effective(ep_feed.download_path, gs.download_path if gs else None, "/downloads")
-    date_prefix = _effective(ep_feed.filename_date_prefix, gs.filename_date_prefix if gs else None, True)
-    ep_num_prefix = _effective(ep_feed.filename_episode_number, gs.filename_episode_number if gs else None, True)
-    organize_by_year = _effective(ep_feed.organize_by_year, gs.organize_by_year if gs else None, True)
+    date_prefix = _effective(ep_feed.filename_date_prefix, gs.filename_date_prefix, True)
+    ep_num_prefix = _effective(ep_feed.filename_episode_number, gs.filename_episode_number, True)
+    organize_by_year = _effective(ep_feed.organize_by_year, gs.organize_by_year, True)
+    timezone = gs.timezone or "UTC"
 
-    folder_name = _sanitize_filename(
-        primary_feed.podcast_group or primary_feed.title or "Unknown Podcast"
+    grp_ids = get_group_feed_ids(db, primary_feed.id)
+    total_eps = (
+        db.query(_func.count(Episode.id))
+        .filter(Episode.feed_id.in_(grp_ids), Episode.hidden.is_(False))
+        .scalar() or 1
     )
-    episode_title = _sanitize_filename(ep.title or "Untitled Episode")
-
-    parts = []
-    if date_prefix and ep.published_at:
-        parts.append(ep.published_at.strftime("%Y-%m-%d"))
-    if ep_num_prefix and ep.seq_number is not None:
-        grp_ids = get_group_feed_ids(db, primary_feed.id)
-        total_eps = (
-            db.query(func.count(Episode.id))
-            .filter(Episode.feed_id.in_(grp_ids), Episode.hidden.is_(False))
-            .scalar() or 1
-        )
-        pad = max(3, math.ceil(math.log10(total_eps + 1)))
-        parts.append(str(ep.seq_number).zfill(pad))
-    parts.append(episode_title)
-
+    stem = build_filename_stem(ep, date_prefix, ep_num_prefix, total_eps, timezone)
     _, ext = os.path.splitext(ep.file_path)
     if not ext:
         ext = ".mp3"
-    filename = " - ".join(parts) + ext
 
-    dir_parts = [base_dir, folder_name]
+    dir_parts = [get_podcast_folder(primary_feed, db)]
     if organize_by_year and ep.published_at:
-        dir_parts.append(str(ep.published_at.year))
-    return os.path.join(*dir_parts, filename)
+        dir_parts.append(str(_local_pub_date(ep.published_at, timezone).year))
+    return os.path.join(*dir_parts, stem + ext)
 
 
 @router.post("/{feed_id}/import-files")
@@ -1227,26 +1356,27 @@ def import_files(
     feed_id: int,
     body: ImportFilesRequest,
     background_tasks: BackgroundTasks,
+    user: CurrentUser,
     db: Session = Depends(get_db),
 ):
     from app.importer import import_directory, get_import_status, _import_jobs
 
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    access = feed_access(db, user, feed_id, owner="import files into it")   # files enter the owner's library
+    if not has_permission(user, "can_import"):
+        raise HTTPException(status_code=403, detail="Your account isn't allowed to import from server folders. Ask your admin to enable this for you.")
+    feed = access.feed
 
     existing = get_import_status(feed_id)
     if existing and existing.get("status") == "running":
         raise HTTPException(status_code=409, detail="Import already running for this feed")
 
-    from app.utils import assert_safe_path
+    from app.paths import assert_import_source
     directory = body.directory.strip()
+    # Permission first: whether a path exists is not told to someone who may
+    # not look there.
+    directory = assert_import_source(directory, user, db)
     if not os.path.isdir(directory):
         raise HTTPException(status_code=400, detail="Directory not found")
-    try:
-        directory = assert_safe_path(directory)
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Access to this directory is not permitted")
 
     # Save settings as feed defaults before the background task reads them
     if body.save_as_defaults:
@@ -1287,8 +1417,10 @@ def import_files(
 
 
 @router.get("/{feed_id}/import-status")
-def import_status(feed_id: int, db: Session = Depends(get_db)):
+def import_status(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     from app.importer import get_import_status
+    # The job dict names server paths, so it is for whoever may start an import.
+    feed_access(db, user, feed_id, owner="see its imports")
     status = get_import_status(feed_id)
     if status is None:
         # "Nothing is importing" is an answer, not a missing resource — the
@@ -1302,8 +1434,9 @@ def import_status(feed_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{feed_id}/import-preview-status")
-def import_preview_status(feed_id: int):
+def import_preview_status(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     from app.importer import get_preview_status
+    feed_access(db, user, feed_id, owner="see its imports")
     status = get_preview_status(feed_id)
     if status is None:
         return {"phase": "idle", "current": 0, "total": 0, "message": ""}
@@ -1311,22 +1444,21 @@ def import_preview_status(feed_id: int):
 
 
 @router.post("/{feed_id}/import-preview")
-def import_preview(feed_id: int, body: ImportPreviewRequest, db: Session = Depends(get_db)):
+def import_preview(feed_id: int, body: ImportPreviewRequest, user: CurrentUser, db: Session = Depends(get_db)):
     """Scan a directory and return per-file match results without writing anything to DB."""
     from app.importer import preview_import_directory
 
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed_access(db, user, feed_id, owner="import files into it")   # files enter the owner's library
+    if not has_permission(user, "can_import"):
+        raise HTTPException(status_code=403, detail="Your account isn't allowed to import from server folders. Ask your admin to enable this for you.")
 
-    from app.utils import assert_safe_path
+    from app.paths import assert_import_source
     directory = body.directory.strip()
+    # Permission first: whether a path exists is not told to someone who may
+    # not look there.
+    directory = assert_import_source(directory, user, db)
     if not os.path.isdir(directory):
         raise HTTPException(status_code=400, detail="Directory not found on server")
-    try:
-        directory = assert_safe_path(directory)
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Access to this directory is not permitted")
 
     return preview_import_directory(feed_id, directory, db,
                                     filename_format=body.filename_format)
@@ -1337,20 +1469,28 @@ def import_stage(
     feed_id: int,
     body: ImportStageRequest,
     background_tasks: BackgroundTasks,
+    user: CurrentUser,
     db: Session = Depends(get_db),
 ):
     """Execute a staged import with explicit per-file episode assignments."""
     from app.importer import get_import_status, _import_jobs
 
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    access = feed_access(db, user, feed_id, owner="import files into it")   # files enter the owner's library
+    if not has_permission(user, "can_import"):
+        raise HTTPException(status_code=403, detail="Your account isn't allowed to import from server folders. Ask your admin to enable this for you.")
+    feed = access.feed
 
     existing = get_import_status(feed_id)
     if existing and existing.get("status") == "running":
         raise HTTPException(status_code=409, detail="Import already running for this feed")
 
     items = [item.model_dump() for item in body.items]
+    # Every source path is checked here, in the request, before the
+    # background job (which has no caller) touches anything.
+    from app.paths import assert_import_source
+    for item in items:
+        if not item.get("skip", False):
+            item["path"] = assert_import_source(item["path"], user, db)
     to_process_count = sum(1 for i in items if not i.get("skip", False))
     _import_jobs[feed_id] = {
         "status": "running", "total": to_process_count, "processed": 0,
@@ -1377,18 +1517,19 @@ def import_stage(
 
 
 @router.get("/{feed_id}/cover.jpg")
-def get_feed_cover(feed_id: int, db: Session = Depends(get_db)):
+def get_feed_cover(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Serve the local cover.jpg for a podcast folder."""
     from fastapi.responses import FileResponse
     from app.downloader import get_podcast_folder
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id).feed
     try:
+        from app.paths import assert_within_owner_root
         folder = get_podcast_folder(feed, db)
         cover = os.path.join(folder, "cover.jpg")
         if os.path.exists(cover):
-            return FileResponse(cover, media_type="image/jpeg")
+            return FileResponse(assert_within_owner_root(cover, feed, db), media_type="image/jpeg")
+    except HTTPException:
+        raise
     except Exception:
         pass
     raise HTTPException(status_code=404, detail="No local cover art found")
@@ -1397,13 +1538,12 @@ def get_feed_cover(feed_id: int, db: Session = Depends(get_db)):
 @router.post("/{feed_id}/upload-cover", response_model=FeedOut)
 async def upload_feed_cover(
     feed_id: int,
+    user: CurrentUser,
     image: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
     """Upload a local image file to use as the podcast cover art."""
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, perm="can_edit_metadata").feed
     try:
         from app.downloader import get_podcast_folder
         folder = get_podcast_folder(feed, db)
@@ -1421,7 +1561,7 @@ async def upload_feed_cover(
         except Exception:
             log.warning("Cover upload rejected: not a valid image for feed %d", feed_id)
             raise HTTPException(status_code=400, detail="File is not a valid image")
-        with open(cover_path, "wb") as f:
+        with open_for_writing(cover_path, "wb") as f:
             f.write(contents)
         # Hand ownership of this file to the user: dropping the source marker is
         # what stops the next feed refresh from fetching the RSS artwork back
@@ -1440,15 +1580,13 @@ async def upload_feed_cover(
     db.commit()
     db.refresh(feed)
     log.info("Cover art uploaded for: %s (id=%d)", feed.title or feed.url, feed_id)
-    return _feed_out(feed, db)
+    return _feed_out(feed, db, user)
 
 
 @router.delete("/{feed_id}/cover", response_model=FeedOut)
-def delete_feed_cover(feed_id: int, db: Session = Depends(get_db)):
+def delete_feed_cover(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Remove the custom cover art (local file and/or custom URL)."""
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, perm="can_edit_metadata").feed
     try:
         from app.downloader import get_podcast_folder
         folder = get_podcast_folder(feed, db)
@@ -1469,17 +1607,15 @@ def delete_feed_cover(feed_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(feed)
     log.info("Cover art removed for: %s (id=%d)", feed.title or feed.url, feed_id)
-    return _feed_out(feed, db)
+    return _feed_out(feed, db, user)
 
 
 @router.get("/{feed_id}/clean-rss")
-def download_clean_rss(feed_id: int, db: Session = Depends(get_db)):
+def download_clean_rss(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Return a clean RSS/XML file as a browser download."""
     from fastapi.responses import Response
     from datetime import date
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, owner="export its RSS archive").feed
     try:
         from app.rss_generator import build_clean_feed_xml, _sanitize_filename
         xml_content = build_clean_feed_xml(feed_id, db)
@@ -1584,69 +1720,80 @@ def _bg_sync(feed_id: int):
 # ---------------------------------------------------------------------------
 
 @router.get("/{feed_id}/supplementary", response_model=list[FeedOut])
-def list_supplementary(feed_id: int, db: Session = Depends(get_db)):
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+def list_supplementary(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    feed_access(db, user, feed_id)
     subs = db.query(Feed).filter(Feed.primary_feed_id == feed_id).all()
-    return [_feed_out(f, db) for f in subs]
+    return [_feed_out(f, db, user) for f in subs]
 
 
 @router.post("/{feed_id}/supplementary", response_model=FeedOut, status_code=201)
-def add_supplementary(feed_id: int, body: FeedCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    primary = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not primary:
-        raise HTTPException(status_code=404, detail="Feed not found")
+def add_supplementary(feed_id: int, body: FeedCreate, background_tasks: BackgroundTasks,
+        user: CurrentUser, db: Session = Depends(get_db)):
+    # Owner only, like the subscription URL: a source the podcast is fetched
+    # from is fetched under the owner's network rule, so only the owner may
+    # name one. (It also keeps the owner's other subscriptions out of a
+    # sharee's sight: the 409 below would reveal them.)
+    access = feed_access(db, user, feed_id, owner="add a supplementary feed")
+    primary = access.feed
 
-    # Normalise local file paths to file:// URIs so feedparser can handle them
-    url = body.url
-    if url.startswith("/") or (len(url) > 2 and url[1] == ":" and url[2] in ("/", "\\")):
-        url = "file://" + url
-    else:
-        url = resolve_feed_url(url)
+    url = resolve_feed_url(body.url)
+    from app.access import assert_url_allowed
+    assert_url_allowed(url, "Feed URL", allow_private=(user.role == "admin"))
     body = type(body)(url=url)
 
     if body.url == primary.url:
         raise HTTPException(status_code=400, detail="Cannot link a feed to itself")
 
-    # Reuse existing feed record if URL already tracked, otherwise create new
-    sub = db.query(Feed).filter(Feed.url == body.url).first()
+    # The owner may already follow this URL. If it is already linked here,
+    # that is a no-op; anything else is refused — turning one of the owner's
+    # standalone podcasts into a supplementary would hand its episodes to
+    # everyone this feed is shared with.
+    sub = db.query(Feed).filter(Feed.url == body.url, Feed.owner_id == primary.owner_id).first()
     if sub:
-        if sub.primary_feed_id and sub.primary_feed_id != feed_id:
-            raise HTTPException(status_code=409, detail="Feed is already supplementary to another feed")
-        sub.primary_feed_id = feed_id
-        db.commit()
-        db.refresh(sub)
-        return _feed_out(sub, db)
+        if sub.primary_feed_id == feed_id:
+            return _feed_out(sub, db, user)
+        shared = db.query(FeedShare.id).filter(FeedShare.feed_id == primary.id).first() is not None
+        if sub.primary_feed_id is None and not shared:
+            # The owner folds one of their own standalone podcasts into this
+            # one. Only while nobody else can
+            # see this podcast: otherwise the move would hand the standalone's
+            # episodes to every sharee.
+            sub.primary_feed_id = feed_id
+            db.commit()
+            db.refresh(sub)
+            log.info("Standalone feed %d folded into %d as a supplementary", sub.id, feed_id)
+            return _feed_out(sub, db, user)
+        raise HTTPException(status_code=409, detail="That feed is already followed on its own. Delete it first if you want it as a supplementary feed.")
 
-    sub = Feed(url=body.url, primary_feed_id=feed_id)
-    db.add(sub)
-    db.flush()
-
+    # Fetched BEFORE the row exists: a URL that cannot be read now is refused
+    # outright rather than stored and retried by the scheduler forever.
     try:
-        metadata = fetch_feed_metadata(body.url)
-        sub.title = metadata.get("title")
-        sub.description = metadata.get("description")
-        sub.image_url = metadata.get("image_url")
-        sub.website_url = metadata.get("website_url")
-        sub.author = metadata.get("author")
-        sub.language = metadata.get("language")
-        sub.category = metadata.get("category")
+        metadata = fetch_feed_metadata(body.url, allow_private=(user.role == "admin"))
     except Exception as e:
-        sub.last_error = str(e)
+        raise HTTPException(status_code=422, detail=f"Could not read that feed: {e}")
 
+    sub = Feed(owner_id=primary.owner_id, url=body.url, primary_feed_id=feed_id)
+    sub.title = metadata.get("title")
+    sub.description = metadata.get("description")
+    sub.image_url = metadata.get("image_url")
+    sub.website_url = metadata.get("website_url")
+    sub.author = metadata.get("author")
+    sub.language = metadata.get("language")
+    sub.category = metadata.get("category")
+    db.add(sub)
     db.commit()
     db.refresh(sub)
     log.info("Supplementary feed linked to %s (id=%d): %s", primary.title or primary.url, feed_id, body.url)
     from app.scheduler import schedule_feed
     schedule_feed(sub.id)
     background_tasks.add_task(_bg_sync, sub.id)
-    return _feed_out(sub, db)
+    return _feed_out(sub, db, user)
 
 
 @router.post("/{feed_id}/import-feed-xml")
 async def import_feed_xml(
     feed_id: int,
+    user: CurrentUser,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
@@ -1655,9 +1802,7 @@ async def import_feed_xml(
     Only episode records are added/updated — no metadata overwrites happen to the feed itself.
     """
     import tempfile
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, owner="import episodes from a feed file").feed
 
     _XML_MAX_BYTES = 50 * 1024 * 1024
     content = await file.read(_XML_MAX_BYTES + 1)
@@ -1701,6 +1846,7 @@ async def import_feed_xml(
 @router.post("/{feed_id}/preview-feed-xml")
 async def preview_feed_xml(
     feed_id: int,
+    user: CurrentUser,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
@@ -1709,9 +1855,7 @@ async def preview_feed_xml(
     The file is saved to a temp path and a temp_id is returned so the client
     can follow up with commit-feed-xml once the user resolves each collision.
     """
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, owner="import episodes from a feed file").feed
 
     _XML_MAX_BYTES = 50 * 1024 * 1024
     content = await file.read(_XML_MAX_BYTES + 1)
@@ -1733,8 +1877,10 @@ async def preview_feed_xml(
         log.warning("Failed to preview feed XML for feed %d: %s", feed_id, exc)
         raise HTTPException(status_code=400, detail=f"Failed to parse feed XML: {exc}")
 
+    import time as _time
+    _sweep_pending_xml(user.id, feed_id)
     temp_id = str(_uuid.uuid4())
-    _pending_xml_imports[temp_id] = tmp.name
+    _pending_xml_imports[temp_id] = (tmp.name, user.id, feed_id, _time.monotonic())
     return {"temp_id": temp_id, **result}
 
 
@@ -1742,6 +1888,7 @@ async def preview_feed_xml(
 async def commit_feed_xml(
     feed_id: int,
     body: _CommitXmlBody,
+    user: CurrentUser,
     db: Session = Depends(get_db),
 ):
     """Apply a collision-reviewed XML import.
@@ -1751,13 +1898,15 @@ async def commit_feed_xml(
       "use_imported"  — update the existing episode in-place with the imported data
       "keep_both"     — add both; tag the newer one with [dupe]
     """
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed = feed_access(db, user, feed_id, owner="import episodes from a feed file").feed
 
-    tmp_path = _pending_xml_imports.pop(body.temp_id, None)
-    if not tmp_path or not os.path.exists(tmp_path):
+    entry = _pending_xml_imports.pop(body.temp_id, None)
+    # Bound to the account and feed that previewed it.
+    if not entry or entry[1] != user.id or entry[2] != feed_id or not os.path.exists(entry[0]):
+        if entry:
+            _drop_pending_xml_path(entry[0])
         raise HTTPException(status_code=400, detail="Import session expired or not found")
+    tmp_path = entry[0]
 
     try:
         added, skipped = sync_feed_episodes(
@@ -1794,23 +1943,19 @@ async def commit_feed_xml(
 
 
 @router.get("/{feed_id}/cleanup-preview")
-def cleanup_preview(feed_id: int, db: Session = Depends(get_db)):
+def cleanup_preview(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Return how many files would be deleted by cleanup without deleting them."""
     from app.cleanup import preview_keep_latest_cleanup
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed_access(db, user, feed_id, perm="can_manage_files")
     return preview_keep_latest_cleanup(feed_id, db)
 
 
 @router.post("/{feed_id}/autoclean/run")
-def run_feed_autoclean(feed_id: int, db: Session = Depends(get_db)):
+def run_feed_autoclean(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Immediately run auto-cleanup for a specific feed."""
     from app.cleanup import run_keep_latest_cleanup
     from app.activity import mark_autoclean_start, mark_autoclean_done
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+    feed_access(db, user, feed_id, perm="can_manage_files")
     mark_autoclean_start()
     try:
         deleted = run_keep_latest_cleanup(feed_id, db)
@@ -1821,6 +1966,7 @@ def run_feed_autoclean(feed_id: int, db: Session = Depends(get_db)):
 
 @router.post("/from-xml", response_model=FeedOut, status_code=201)
 async def create_feed_from_xml(
+    user: CurrentUser,
     file: UploadFile = File(...),
     title_override: Optional[str] = Form(None),
     allow_existing_folder: bool = Form(False),
@@ -1875,7 +2021,7 @@ async def create_feed_from_xml(
 
         # Check for folder-name conflict before committing anything
         if not allow_existing_folder:
-            existing_folder = _existing_folder_conflict(feed_title, db)
+            existing_folder = _existing_folder_conflict(feed_title, db, user)
             if existing_folder:
                 path, file_count = existing_folder
                 raise HTTPException(
@@ -1892,7 +2038,7 @@ async def create_feed_from_xml(
                         "file_count": file_count,
                     },
                 )
-        conflict = _check_title_conflict(feed_title, db)
+        conflict = _check_title_conflict(feed_title, db, user.id)
         if conflict:
             raise HTTPException(
                 status_code=409,
@@ -1905,6 +2051,7 @@ async def create_feed_from_xml(
             local_url = f"local:{_uuid.uuid4().hex[:16]}"
 
         feed = Feed(
+            owner_id=user.id,
             url=local_url,
             title=feed_title,
             description=description,
@@ -1930,7 +2077,7 @@ async def create_feed_from_xml(
             "Feed created from XML: '%s' (id=%d) — %d episode(s) added, %d skipped",
             feed.title, feed.id, len(added or []), skipped,
         )
-        return _feed_out(feed, db)
+        return _feed_out(feed, db, user)
 
     except HTTPException:
         raise
@@ -1949,6 +2096,7 @@ async def create_feed_from_xml(
 @router.post("/opml", status_code=200)
 async def import_opml(
     background_tasks: BackgroundTasks,
+    user: CurrentUser,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
@@ -1987,7 +2135,7 @@ async def import_opml(
         if not xml_url:
             continue
         opml_title = (outline.get("text") or outline.get("title") or "").strip() or None
-        existing = db.query(Feed).filter(Feed.url == xml_url).first()
+        existing = db.query(Feed).filter(Feed.url == xml_url, Feed.owner_id == user.id).first()
         if existing:
             skipped += 1
             results.append({"status": "skipped", "title": existing.title or opml_title or xml_url})
@@ -1995,14 +2143,14 @@ async def import_opml(
         try:
             resolved = resolve_feed_url(xml_url)
             # Check again with resolved URL
-            existing2 = db.query(Feed).filter(Feed.url == resolved).first()
+            existing2 = db.query(Feed).filter(Feed.url == resolved, Feed.owner_id == user.id).first()
             if existing2:
                 skipped += 1
                 results.append({"status": "skipped", "title": existing2.title or opml_title or resolved})
                 continue
             # Add feed without blocking on metadata fetch — the background sync will
             # populate title, description, image, and episodes.
-            feed = Feed(url=resolved, title=opml_title)
+            feed = Feed(owner_id=user.id, url=resolved, title=opml_title)
             db.add(feed)
             db.commit()
             db.refresh(feed)
@@ -2022,7 +2170,8 @@ async def import_opml(
 
 
 @router.delete("/{feed_id}/supplementary/{sub_id}", status_code=204)
-def remove_supplementary(feed_id: int, sub_id: int, db: Session = Depends(get_db)):
+def remove_supplementary(feed_id: int, sub_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    feed_access(db, user, feed_id, perm="can_manage_feed")
     sub = db.query(Feed).filter(Feed.id == sub_id, Feed.primary_feed_id == feed_id).first()
     if not sub:
         raise HTTPException(status_code=404, detail="Supplementary feed not found")

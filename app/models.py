@@ -1,11 +1,90 @@
 from datetime import datetime
-from typing import Optional
 from sqlalchemy import (
     Column, Integer, String, Boolean, DateTime,
-    ForeignKey, JSON, Text, BigInteger,
+    ForeignKey, JSON, Text, BigInteger, Index, UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 from app.database import Base
+
+# Which RSS field fills each ID3 frame, for settings that don't choose.
+DEFAULT_ID3_MAPPING: dict[str, str] = {
+    "TIT2": "episode.title",
+    "TPE1": "episode.author",
+    "TALB": "feed.title",
+    "TDRC": "episode.published",
+    "TRCK": "episode.episode_number",
+    "TPOS": "episode.season_number",
+    "TCON": "feed.category",
+    "COMM": "episode.description",
+    "APIC": "episode.image",
+    "TPUB": "feed.author",
+}
+
+
+class User(Base):
+    """An account. Exactly one row has storage_root == '' — the root admin,
+    whose library lives at the download root (so an upgraded library stays
+    where it is). Everyone else is sandboxed under users/<username>/."""
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True)
+    # Unique case-insensitively (index ux_users_username_nocase, app/database.py).
+    username = Column(String(64), nullable=False)
+    # NULL = cannot log in (the root admin on an instance that never set a password).
+    password_hash = Column(String, nullable=True)
+    role = Column(String, nullable=False, default="user")            # 'admin' | 'user'
+    is_active = Column(Boolean, nullable=False, default=True)
+    # Relative to the download root; '' for the root admin, 'users/<username>'
+    # for everyone else. Fixed at creation: a rename never moves files.
+    storage_root = Column(String, nullable=False, default="")
+    # Admin-granted permissions. Admins always have both.
+    can_create_api_keys = Column(Boolean, nullable=False, default=False)
+    can_import = Column(Boolean, nullable=False, default=False)
+    # Set when an admin hands over a temporary password.
+    must_change_password = Column(Boolean, nullable=False, default=False)
+    failed_login_count = Column(Integer, nullable=False, default=0)
+    locked_until = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    last_login_at = Column(DateTime, nullable=True)
+    last_login_ip = Column(String(64), nullable=True)
+    last_login_user_agent = Column(String(256), nullable=True)
+
+    settings = relationship("UserSettings", uselist=False, cascade="all, delete-orphan",
+                            passive_deletes=True)
+
+    @property
+    def is_root_admin(self) -> bool:
+        return self.storage_root == ""
+
+
+# The per-user settings. Same names, types and defaults as the matching
+# GlobalSettings columns, so either row can be read through one interface
+# (app.users.effective_settings).
+class UserSettings(Base):
+    __tablename__ = "user_settings"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    theme = Column(String, default="midnight")
+    default_play_order = Column(String, default="oldest")
+    auto_played_threshold = Column(Integer, default=95)
+    show_suggested_listening = Column(Boolean, default=True)
+    episode_page_size = Column(Integer, default=10000)
+    auto_download_new = Column(Boolean, default=True)
+    autoclean_enabled = Column(Boolean, default=False)
+    autoclean_mode = Column(String, default="unplayed")
+    keep_latest = Column(Integer, nullable=True)
+    keep_unplayed = Column(Boolean, default=True)
+    filename_date_prefix = Column(Boolean, default=True)
+    filename_episode_number = Column(Boolean, default=True)
+    organize_by_year = Column(Boolean, default=True)
+    save_xml = Column(Boolean, default=True)
+    default_id3_mapping = Column(JSON, default=dict)
+
+
+# Names of the settings that live per user (see UserSettings). Everything else
+# on GlobalSettings is instance-wide and admin-only.
+USER_SETTING_FIELDS = tuple(c.name for c in UserSettings.__table__.columns if c.name != "user_id")
 
 
 class GlobalSettings(Base):
@@ -92,9 +171,14 @@ class AuthSession(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     token = Column(String, nullable=False, unique=True, index=True)
+    # Nullable at the DDL level for the sake of the upgrade path; code treats a
+    # session without a user as invalid.
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     expires_at = Column(DateTime, nullable=False)
     last_used_at = Column(DateTime, nullable=True)
+    ip = Column(String(64), nullable=True)
+    user_agent = Column(String(256), nullable=True)
 
 
 class ApiKey(Base):
@@ -107,16 +191,25 @@ class ApiKey(Base):
     key_hash = Column(String, nullable=False, unique=True, index=True)
     # Leading characters of the key, kept so the list can identify it without the secret
     key_prefix = Column(String, nullable=False)
+    # The account the key acts as. A key can never do more than its user.
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     last_used_at = Column(DateTime, nullable=True)
+    last_used_ip = Column(String(64), nullable=True)
+    last_used_user_agent = Column(String(256), nullable=True)
 
 
 class Feed(Base):
     __tablename__ = "feeds"
+    # A podcast can be followed by several people, each with their own row,
+    # folder and files — so the URL is unique per owner, not per instance.
+    __table_args__ = (UniqueConstraint("owner_id", "url", name="uq_feeds_owner_url"),)
 
     id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String, nullable=True)
-    url = Column(String, unique=True, nullable=False)
+    url = Column(String, nullable=False)
     description = Column(Text, nullable=True)
     image_url = Column(String, nullable=True)
     website_url = Column(String, nullable=True)
@@ -158,6 +251,9 @@ class Feed(Base):
 
     # User-supplied cover art (overrides image_url from RSS)
     custom_image_url = Column(String, nullable=True)
+    # Whether the RSS last came from a private address; decides whether the
+    # URLs it names may too (app.netfetch.discovered_may_use_private).
+    on_private_network = Column(Boolean, nullable=True)
 
     # Auto-cleanup: keep only the N most recent downloaded episodes (None = disabled)
     keep_latest = Column(Integer, nullable=True)
@@ -188,6 +284,28 @@ class Feed(Base):
         "Episode", back_populates="feed", cascade="all, delete-orphan",
         order_by="Episode.published_at.desc()",
     )
+    # ORM-level cascade as well as the FK's: the ORM-only test fixture never
+    # turns PRAGMA foreign_keys on.
+    shares = relationship("FeedShare", cascade="all, delete-orphan", passive_deletes=True)
+
+
+class FeedShare(Base):
+    """A podcast one account lets another listen to. Rows attach to PRIMARY
+    feeds only (supplementary feeds inherit). Every flag off = listen only;
+    the owner alone can delete the feed or change who it is shared with."""
+    __tablename__ = "feed_shares"
+    __table_args__ = (UniqueConstraint("feed_id", "user_id", name="uq_feed_shares_feed_user"),)
+
+    id = Column(Integer, primary_key=True)
+    feed_id = Column(Integer, ForeignKey("feeds.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    granted_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=True)
+    can_download = Column(Boolean, nullable=False, default=False)
+    can_manage_files = Column(Boolean, nullable=False, default=False)
+    can_edit_metadata = Column(Boolean, nullable=False, default=False)
+    can_manage_feed = Column(Boolean, nullable=False, default=False)
 
 
 class Episode(Base):
@@ -237,20 +355,45 @@ class Episode(Base):
     id3_tags_outdated = Column(Boolean, default=False)  # custom tags set but not yet written to file
     imported = Column(Boolean, default=False)  # True when episode file was imported (not downloaded from RSS)
 
-    # Playback tracking
-    played = Column(Boolean, default=False, index=True)
-    play_position_seconds = Column(Integer, default=0)
-    last_played_at = Column(DateTime, nullable=True)
+    # Playback state (played, position, last played) is per listener and lives
+    # in EpisodeUserState. The old episodes.played / play_position_seconds /
+    # last_played_at columns still exist in upgraded databases, zeroed and
+    # unread; they are deliberately absent from this model so a stale shared
+    # value can never be serialised by mistake.
 
     created_at = Column(DateTime, default=datetime.utcnow)
 
     feed = relationship("Feed", back_populates="episodes")
 
 
+class EpisodeUserState(Base):
+    """One listener's state for one episode. Rows exist only once an episode
+    has been touched (played, position > 0, or last_played_at set), so the
+    table stays small; absence means "never played"."""
+    __tablename__ = "episode_user_state"
+    __table_args__ = (
+        # Cascade speed: deleting a feed deletes its episodes, and SQLite checks
+        # this table for each one.
+        Index("ix_eus_episode", "episode_id"),
+        # "My activity" queries: continue listening, in-progress counts, resume.
+        Index("ix_eus_user_activity", "user_id", "played", "last_played_at"),
+        # The composite PK is the clustered storage, so a (user, episode) probe
+        # reads the row without a second lookup.
+        {"sqlite_with_rowid": False},
+    )
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    episode_id = Column(Integer, ForeignKey("episodes.id", ondelete="CASCADE"), primary_key=True)
+    played = Column(Boolean, nullable=False, default=False)
+    play_position_seconds = Column(Integer, nullable=False, default=0)
+    last_played_at = Column(DateTime, nullable=True)
+
+
 class Playlist(Base):
     __tablename__ = "playlists"
 
     id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String, nullable=False)
     description = Column(Text, nullable=True)
     # 'custom' (shown as "Manual") playlists use PlaylistEpisode rows; 'smart'
@@ -283,9 +426,10 @@ class PlaylistEpisode(Base):
 
 
 class PlayerState(Base):
+    """What each user is listening to: one row per user, keyed by user_id."""
     __tablename__ = "player_state"
 
-    id = Column(Integer, primary_key=True, default=1)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     current_episode_id = Column(Integer, ForeignKey("episodes.id", ondelete="SET NULL"), nullable=True)
     context_type = Column(String, nullable=True)   # 'feed' | 'playlist'
     context_id = Column(Integer, nullable=True)    # feed_id or playlist_id

@@ -84,8 +84,11 @@ async function _refreshFeedsGrid() {
   if (sub) sub.textContent = `${feeds.length} podcast${feeds.length !== 1 ? "s" : ""}`;
 }
 
+const _USERS_ICON = '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>';
+
 function _feedCardMeta(f) {
   return `
+    ${f.is_owner === false ? `<span class="badge badge-default" title="Shared by ${escHTML(f.owner_username || "")}">${svg(_USERS_ICON, 'width="10" height="10"')} ${escHTML(f.owner_username || "shared")}</span>` : ""}
     <span class="badge badge-default">${f.episode_count} eps</span>
     <span class="badge badge-success">${f.downloaded_count} downloaded</span>
     <span class="badge ${f.unplayed_count > 0 ? "badge-primary" : "badge-default"}">${f.unplayed_count} unplayed</span>
@@ -331,8 +334,18 @@ async function viewFeeds() {
     }
 
     if (btn.dataset.action === "delete") {
-      const title = btn.dataset.title || "this feed";
-      Modal.open("Delete Feed", `
+      const title = escHTML(btn.dataset.title || "this feed");
+      const shared = btn.dataset.shared === "1";
+      Modal.open(shared ? "Remove from your library?" : "Delete Feed", shared ? `
+        <p style="margin:0 0 20px;color:var(--text-2)">
+          <strong>${title}</strong> was shared with you. It stays in its owner's library and
+          disappears from yours, along with your playlist entries and listening progress for it.
+        </p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" data-action="modal-close">Cancel</button>
+          <button class="btn btn-danger" id="btn-confirm-delete">Remove</button>
+        </div>
+      ` : `
         <p style="margin:0 0 14px">Delete <strong>${title}</strong>?</p>
         <label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer;margin-bottom:20px">
           <input type="checkbox" id="del-files-chk" style="margin-top:2px" />
@@ -367,7 +380,7 @@ async function viewFeeds() {
 
           try {
             await API.deleteFeed(id, deleteFiles);
-            Toast.success("Feed deleted");
+            Toast.success(shared ? "Removed from your library" : "Feed deleted");
             window._deletingFeedIds?.delete(id);
             await _refreshFeedsGrid();
           } catch (err) {
@@ -412,7 +425,7 @@ function feedCard(f) {
           <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
         </svg>
       </button>
-      <button class="feed-card-action feed-card-action-delete" data-action="delete" data-id="${f.id}" data-title="${escHTML(f.title || f.url)}" title="Delete this feed">
+      <button class="feed-card-action feed-card-action-delete" data-action="delete" data-id="${f.id}" data-title="${escHTML(f.title || f.url)}" data-shared="${f.is_owner === false ? "1" : ""}" title="${f.is_owner === false ? "Remove from my library" : "Delete this feed"}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
           <polyline points="3 6 5 6 21 6"/>
           <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
@@ -433,7 +446,8 @@ window.filterFeedCards = function () {
   _feedsVisible = q
     ? _feedsData.filter((f) =>
         (f.title || "").toLowerCase().includes(q) ||
-        (f.author || "").toLowerCase().includes(q))
+        (f.author || "").toLowerCase().includes(q) ||
+        (f.owner_username || "").toLowerCase().includes(q))
     : _feedsData;
   _renderFeedsGrid();
 };
@@ -594,7 +608,7 @@ function showAddFeedModal() {
         </p>
         ${folderConflict && folderPath ? `<div class="form-hint" style="margin:-8px 0 12px;word-break:break-all">${escHTML(folderPath)}</div>` : ""}
         <div class="form-group">
-          <input class="form-control" id="rss-rename-input" type="text" value="${conflictTitle}" autocomplete="off" />
+          <input class="form-control" id="rss-rename-input" type="text" value="${escHTML(conflictTitle)}" autocomplete="off" />
           <div class="form-hint" style="margin-top:5px">This name is used as the folder name only — the podcast title from the feed is kept as-is.</div>
         </div>
         <div id="rss-rename-err" style="color:var(--error);font-size:13px;display:none;margin-bottom:8px"></div>
@@ -700,11 +714,11 @@ function showAddFeedModal() {
       document.getElementById("modal-title").textContent = "Name Already In Use";
       B.innerHTML = `
         <p style="color:var(--text-2);font-size:13px;margin:0 0 14px;line-height:1.5">
-          A podcast named <strong>${conflictTitle}</strong> already exists.
+          A podcast named <strong>${escHTML(conflictTitle)}</strong> already exists.
           Enter an alternative title for the new podcast:
         </p>
         <div class="form-group">
-          <input class="form-control" id="xml-rename-input" type="text" value="${conflictTitle}" autocomplete="off" />
+          <input class="form-control" id="xml-rename-input" type="text" value="${escHTML(conflictTitle)}" autocomplete="off" />
         </div>
         <div id="xml-rename-err" style="color:var(--error);font-size:13px;display:none;margin-bottom:8px"></div>
         <div class="modal-actions">

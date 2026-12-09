@@ -20,7 +20,7 @@ A self-hosted podcast manager with a clean web UI. Subscribe to RSS feeds, auto-
 - **Search** — full-text search across all episodes
 - **Stats** — library-wide and per-feed statistics with charts
 - **Themes** — 20+ built-in colour themes
-- **Auth** — optional password protection
+- **Users** — optional login with per-account libraries, listening progress and settings; share a podcast with someone and choose what they may touch; an admin manages accounts (see [docs/users.html](https://castcharm.github.io/castcharm/users.html))
 - **API** — full REST API with Swagger docs at `/api/docs`, usable by external clients via API keys
 
 ---
@@ -61,16 +61,18 @@ Skip this unless you're running behind a reverse proxy in another container or b
 
 | Variable | Default | Description |
 |---|---|---|
-| `CASTCHARM_TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs allowed to set `X-Forwarded-For`. `127.0.0.1` and `::1` are trusted by default, so a proxy on the same host needs no change. Add your proxy's container IP if it runs separately, otherwise the login rate-limit lumps every failed attempt together under the proxy's address. |
+| `CASTCHARM_TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs or ranges (e.g. `172.18.0.5`, `172.16.0.0/12`) allowed to set `X-Forwarded-For`. Only `127.0.0.1` and `::1` are trusted by default. See [Running behind a reverse proxy](#running-behind-a-reverse-proxy). |
+| `CASTCHARM_MAX_DOWNLOAD_MB` | `4096` | Largest single episode file the server will download, in MB. |
+| `CASTCHARM_MIN_FREE_MB` | `1024` | Downloads stop when the download disk would drop below this much free space, in MB. |
 | `APP_VERSION` | `dev` | Version string reported by `/api/status` and shown in the API docs. Set automatically by official container images. |
 
 The login cookie's `Secure` flag is set automatically based on whether the current request came in over HTTPS — no configuration needed for either plain-HTTP or HTTPS deployments.
 
 ### Running behind a reverse proxy
 
-CastCharm works behind nginx, Caddy, Traefik, or any other reverse proxy. If your proxy runs on the same host as CastCharm (the usual setup), no configuration is needed.
+CastCharm works behind nginx, Caddy, Traefik, or any other reverse proxy. It only believes the `X-Forwarded-For` header from addresses you trust, so nobody can pretend to be someone else to dodge the login rate-limit.
 
-If your proxy runs in a *separate container* and you want the login rate-limit to see the real client IP instead of the proxy's, set `CASTCHARM_TRUSTED_PROXIES` to the proxy's container IP.
+From inside the container, a proxy usually doesn't connect from `127.0.0.1`: a proxy in another container connects from its container IP, and one on the Docker host from the Docker network's gateway (often `172.17.0.1`). If CastCharm sees a forwarded request from an address it doesn't trust, it logs that address once ("Ignoring X-Forwarded-For from …"). Put it in `CASTCHARM_TRUSTED_PROXIES`, or the whole Docker range with `172.16.0.0/12`. Until you do, everything still works; the login rate-limit just counts all failed attempts under the proxy's address.
 
 ---
 
@@ -152,10 +154,21 @@ exchange for another one.
 
 ### Notes
 
-- **A key has the same power as logging in** — it can read your library, change
-  settings, and delete downloaded files. There are no read-only keys.
+- **A key has the same power as the account it belongs to** — it can read that
+  account's library, change its settings, and delete its downloaded files, and
+  nothing another account owns. There are no read-only keys.
 - **Keys can't manage keys.** Creating and revoking keys requires a browser
   session, so a leaked key can't mint replacements or hide its own revocation.
+  (A device may list and rename the one key it holds, so an app can confirm
+  its own enrolment.)
+- **Creating keys is a per-account permission** on a server with several
+  accounts; admins always have it and can create keys for other (non-admin)
+  accounts.
+- **URLs you give the server are fetched by the server.** Feed URLs, artwork
+  and enclosures are fetched through a guard that refuses loopback, private
+  and link-local hosts, redirects included, for every account except admins —
+  so a low-trust account cannot use the server to probe its network, while an
+  admin can still follow a podcast hosted on the LAN.
 - **Turning off the toggle disables every key at once**, without deleting them.
 - **If login is disabled, the whole instance is already open** to anyone who can
   reach it, with or without a key. Enable login under Settings → Security if you

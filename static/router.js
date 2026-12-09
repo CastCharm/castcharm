@@ -49,7 +49,7 @@ const Router = {
           content.innerHTML = `<div class="page"><div class="empty-state">
             <div class="empty-state-icon">⚠</div>
             <div class="empty-state-title">Error loading page</div>
-            <div class="empty-state-desc">${e.message}</div>
+            <div class="empty-state-desc">${escHTML(e.message)}</div>
           </div></div>`;
         }
         return;

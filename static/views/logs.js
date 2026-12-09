@@ -9,6 +9,8 @@ let _logsRawMode  = false;
 let _logsLastEntries = [];  // cached for download without extra fetch
 
 async function viewLogs() {
+  // The server log names every account's podcasts and logins: admins only.
+  if (!isAdmin()) { Router.navigate("/"); return; }
   if (window._logsInterval) {
     clearInterval(window._logsInterval);
     window._logsInterval = null;

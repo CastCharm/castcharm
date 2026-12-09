@@ -1,15 +1,17 @@
 "Backend stats endpoints."
-import re
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Feed, Episode
-from app.utils import get_group_feed_ids
+from app.models import Episode, EpisodeUserState, User
+from app.utils import parse_duration_seconds, get_group_feed_ids
+from app.users import CurrentUser
+from app.access import accessible_primary_feeds, feed_access
+from app.user_state import join_state, user_state
 
 router = APIRouter(prefix="/api/stats", tags=["stats"])
 
@@ -17,37 +19,6 @@ router = APIRouter(prefix="/api/stats", tags=["stats"])
 # ---------------------------------------------------------------------------
 # Duration parsing
 # ---------------------------------------------------------------------------
-
-def _parse_seconds(duration: Optional[str]) -> int:
-    """Parse itunes:duration to integer seconds.
-
-    Handles all common forms emitted by podcast feeds:
-      - plain integer:        "3600"
-      - plain float:          "3600.0"
-      - HH:MM:SS:            "1:00:00"
-      - HH:MM:SS.fraction:   "1:00:00.5"
-      - MM:SS:               "60:00"
-    """
-    if not duration:
-        return 0
-    s = duration.strip()
-    # Plain number (int or float)
-    if re.fullmatch(r"[\d.]+", s):
-        try:
-            return int(float(s))
-        except ValueError:
-            return 0
-    # Colon-separated (strip any trailing decimal on the seconds component)
-    parts = s.split(":")
-    try:
-        if len(parts) == 3:
-            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(float(parts[2]))
-        if len(parts) == 2:
-            return int(parts[0]) * 60 + int(float(parts[1]))
-    except (ValueError, IndexError):
-        pass
-    return 0
-
 
 def _simplify_mime(mime: Optional[str]) -> str:
     if not mime:
@@ -198,7 +169,7 @@ def _estimate_kbps(file_size: Optional[int], duration: Optional[str]) -> Optiona
     """Estimate bitrate in kbps from file size and duration string."""
     if not file_size or not duration:
         return None
-    dur_secs = _parse_seconds(duration)
+    dur_secs = parse_duration_seconds(duration)
     if dur_secs <= 0:
         return None
     raw = (file_size * 8) / dur_secs / 1000
@@ -235,18 +206,19 @@ def _total_runtime(feed_ids: Optional[list[int]], db: Session) -> int:
     )
     if feed_ids is not None:
         q = q.filter(Episode.feed_id.in_(feed_ids))
-    return sum(_parse_seconds(row[0]) for row in q.all())
+    return sum(parse_duration_seconds(row[0]) for row in q.all())
 
 
-def _unplayed_by_feed(feed_ids: list[int], db: Session) -> dict[int, int]:
+def _unplayed_by_feed(feed_ids: list[int], db: Session, user_id: int) -> dict[int, int]:
     """Return count of downloaded+unplayed+non-hidden episodes keyed by feed_id."""
+    us = user_state(user_id)
     rows = (
-        db.query(Episode.feed_id, func.count(Episode.id).label("cnt"))
+        join_state(db.query(Episode.feed_id, func.count(Episode.id).label("cnt")), us)
         .filter(
             Episode.feed_id.in_(feed_ids),
             Episode.status == "downloaded",
-            Episode.played.is_(False),
             Episode.hidden.is_(False),
+            us.unplayed,
         )
         .group_by(Episode.feed_id)
         .all()
@@ -254,7 +226,7 @@ def _unplayed_by_feed(feed_ids: list[int], db: Session) -> dict[int, int]:
     return {r.feed_id: r.cnt for r in rows}
 
 
-def _played_not_downloaded_by_feed(feed_ids: list[int], db: Session) -> dict[int, int]:
+def _played_not_downloaded_by_feed(feed_ids: list[int], db: Session, user_id: int) -> dict[int, int]:
     """Return count of played+not-downloaded+non-hidden episodes keyed by feed_id.
 
     These are episodes the user has marked as played but whose audio file is not
@@ -262,10 +234,12 @@ def _played_not_downloaded_by_feed(feed_ids: list[int], db: Session) -> dict[int
     """
     rows = (
         db.query(Episode.feed_id, func.count(Episode.id).label("cnt"))
+        .join(EpisodeUserState, EpisodeUserState.episode_id == Episode.id)
         .filter(
+            EpisodeUserState.user_id == user_id,
+            EpisodeUserState.played.is_(True),
             Episode.feed_id.in_(feed_ids),
             Episode.status != "downloaded",
-            Episode.played.is_(True),
             Episode.hidden.is_(False),
         )
         .group_by(Episode.feed_id)
@@ -274,7 +248,7 @@ def _played_not_downloaded_by_feed(feed_ids: list[int], db: Session) -> dict[int
     return {r.feed_id: r.cnt for r in rows}
 
 
-def _partially_played_by_feed(feed_ids: list[int], db: Session) -> dict[int, int]:
+def _partially_played_by_feed(feed_ids: list[int], db: Session, user_id: int) -> dict[int, int]:
     """Return count of downloaded+not-fully-played+started+non-hidden episodes.
 
     'Partially played' means the user has begun listening (play_position_seconds > 0)
@@ -282,11 +256,13 @@ def _partially_played_by_feed(feed_ids: list[int], db: Session) -> dict[int, int
     """
     rows = (
         db.query(Episode.feed_id, func.count(Episode.id).label("cnt"))
+        .join(EpisodeUserState, EpisodeUserState.episode_id == Episode.id)
         .filter(
+            EpisodeUserState.user_id == user_id,
+            EpisodeUserState.played.is_(False),
+            EpisodeUserState.play_position_seconds > 0,
             Episode.feed_id.in_(feed_ids),
             Episode.status == "downloaded",
-            Episode.played.is_(False),
-            Episode.play_position_seconds > 0,
             Episode.hidden.is_(False),
         )
         .group_by(Episode.feed_id)
@@ -307,14 +283,19 @@ def _episode_durations(feed_ids: list[int], db: Session) -> list[int]:
         )
         .all()
     )
-    return [s for (d,) in rows if (s := _parse_seconds(d)) >= 60]
+    return [s for (d,) in rows if (s := parse_duration_seconds(d)) >= 60]
 
 
-def _total_listen_time(feed_ids: Optional[list[int]], db: Session) -> int:
-    """Sum of play_position_seconds for all non-hidden episodes."""
-    q = db.query(func.coalesce(func.sum(Episode.play_position_seconds), 0)).filter(
-        Episode.hidden.is_(False),
-        Episode.play_position_seconds > 0,
+def _total_listen_time(feed_ids: Optional[list[int]], db: Session, user_id: int) -> int:
+    """Sum of the listener's play positions over non-hidden episodes."""
+    q = (
+        db.query(func.coalesce(func.sum(EpisodeUserState.play_position_seconds), 0))
+        .join(Episode, Episode.id == EpisodeUserState.episode_id)
+        .filter(
+            EpisodeUserState.user_id == user_id,
+            EpisodeUserState.play_position_seconds > 0,
+            Episode.hidden.is_(False),
+        )
     )
     if feed_ids is not None:
         q = q.filter(Episode.feed_id.in_(feed_ids))
@@ -326,15 +307,15 @@ def _total_listen_time(feed_ids: Optional[list[int]], db: Session) -> int:
 # ---------------------------------------------------------------------------
 
 @router.get("", response_model=GlobalStatsOut)
-def get_global_stats(db: Session = Depends(get_db)):
-    episodes_by_year = _year_buckets(None, db)
-    episodes_by_dow  = _dow_buckets(None, db)
-    format_bkdn = _format_breakdown(None, db)
-    total_runtime = _total_runtime(None, db)
-    total_listen = _total_listen_time(None, db)
+def get_global_stats(user: CurrentUser, db: Session = Depends(get_db)):
+    return compute_global_stats(db, user)
 
-    # Primary feeds only (supplementary feeds roll up into their primary)
-    feeds = db.query(Feed).filter(Feed.primary_feed_id.is_(None)).all()
+
+def compute_global_stats(db: Session, user: User) -> GlobalStatsOut:
+    """The stats page for one listener: library-wide figures plus their own
+    played/listening numbers."""
+    # Primary feeds the caller can see (supplementary feeds roll up into their primary)
+    feeds = accessible_primary_feeds(db, user)
 
     # Map each primary feed to all its feed IDs (primary + supplementary)
     sub_map: dict[int, list[int]] = {}
@@ -342,6 +323,12 @@ def get_global_stats(db: Session = Depends(get_db)):
         sub_map[f.id] = get_group_feed_ids(db, f.id)
 
     all_feed_ids = [fid for ids in sub_map.values() for fid in ids]
+
+    episodes_by_year = _year_buckets(all_feed_ids, db)
+    episodes_by_dow  = _dow_buckets(all_feed_ids, db)
+    format_bkdn = _format_breakdown(all_feed_ids, db)
+    total_runtime = _total_runtime(all_feed_ids, db)
+    total_listen = _total_listen_time(all_feed_ids, db, user.id)
 
     # Aggregate totals per feed_id in one pass
     agg_rows = (
@@ -383,12 +370,14 @@ def get_global_stats(db: Session = Depends(get_db)):
     listen_rows = (
         db.query(
             Episode.feed_id,
-            func.coalesce(func.sum(Episode.play_position_seconds), 0).label("secs"),
+            func.coalesce(func.sum(EpisodeUserState.play_position_seconds), 0).label("secs"),
         )
+        .join(EpisodeUserState, EpisodeUserState.episode_id == Episode.id)
         .filter(
+            EpisodeUserState.user_id == user.id,
+            EpisodeUserState.play_position_seconds > 0,
             Episode.feed_id.in_(all_feed_ids),
             Episode.hidden.is_(False),
-            Episode.play_position_seconds > 0,
         )
         .group_by(Episode.feed_id)
         .all()
@@ -400,23 +389,29 @@ def get_global_stats(db: Session = Depends(get_db)):
     runtime_by: dict[int, int] = {}
     dur_list_by: dict[int, list[int]] = {}
     for fid, dur in dur_rows:
-        s = _parse_seconds(dur)
+        s = parse_duration_seconds(dur)
         runtime_by[fid] = runtime_by.get(fid, 0) + s
         if s >= 60:
             dur_list_by.setdefault(fid, []).append(s)
     listen_by = {r.feed_id: int(r.secs or 0) for r in listen_rows}
-    unplayed_by = _unplayed_by_feed(all_feed_ids, db)
-    partial_by = _partially_played_by_feed(all_feed_ids, db)
-    played_not_dl_by = _played_not_downloaded_by_feed(all_feed_ids, db)
+    unplayed_by = _unplayed_by_feed(all_feed_ids, db, user.id)
+    partial_by = _partially_played_by_feed(all_feed_ids, db, user.id)
+    played_not_dl_by = _played_not_downloaded_by_feed(all_feed_ids, db, user.id)
 
     from app.routers.feeds import feed_cover_url
+    from urllib.parse import urlsplit
+
+    def _label(f):
+        # Never the whole URL: a paid feed's carries its token, and sharees
+        # see this list too.
+        return f.title or urlsplit(f.url or "").hostname or "Untitled"
 
     by_feed = []
     for f in feeds:
         ids = sub_map[f.id]
         by_feed.append(FeedStatRow(
             feed_id=f.id,
-            title=f.title or f.url,
+            title=_label(f),
             # This server's cover endpoint, never the feed's RSS artwork URL.
             # The stats page lists every feed at once, so serving raw URLs here
             # meant opening it announced the user to one host per podcast they
@@ -442,7 +437,7 @@ def get_global_stats(db: Session = Depends(get_db)):
         if len(durs) >= 1:
             feed_durations.append(FeedDurationsOut(
                 feed_id=f.id,
-                title=f.title or f.url,
+                title=_label(f),
                 durations=durs,
             ))
 
@@ -461,10 +456,12 @@ def get_global_stats(db: Session = Depends(get_db)):
 
 
 @router.get("/feeds/{feed_id}", response_model=FeedStatsOut)
-def get_feed_stats(feed_id: int, db: Session = Depends(get_db)):
-    feed = db.query(Feed).filter(Feed.id == feed_id).first()
-    if not feed:
-        raise HTTPException(status_code=404, detail="Feed not found")
+def get_feed_stats(feed_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    return compute_feed_stats(db, user, feed_id)
+
+
+def compute_feed_stats(db: Session, user: User, feed_id: int) -> FeedStatsOut:
+    feed_access(db, user, feed_id)
 
     all_ids = get_group_feed_ids(db, feed_id)
 
@@ -472,7 +469,7 @@ def get_feed_stats(feed_id: int, db: Session = Depends(get_db)):
     episodes_by_dow  = _dow_buckets(all_ids, db)
     format_bkdn = _format_breakdown(all_ids, db)
     runtime = _total_runtime(all_ids, db)
-    listen = _total_listen_time(all_ids, db)
+    listen = _total_listen_time(all_ids, db, user.id)
     ep_durations = _episode_durations(all_ids, db)
 
     total = (
@@ -491,37 +488,9 @@ def get_feed_stats(feed_id: int, db: Session = Depends(get_db)):
         .scalar() or 0
     )
 
-    unplayed = (
-        db.query(func.count(Episode.id))
-        .filter(
-            Episode.feed_id.in_(all_ids),
-            Episode.status == "downloaded",
-            Episode.played.is_(False),
-            Episode.hidden.is_(False),
-        )
-        .scalar() or 0
-    )
-    partially_played = (
-        db.query(func.count(Episode.id))
-        .filter(
-            Episode.feed_id.in_(all_ids),
-            Episode.status == "downloaded",
-            Episode.played.is_(False),
-            Episode.play_position_seconds > 0,
-            Episode.hidden.is_(False),
-        )
-        .scalar() or 0
-    )
-    played_not_downloaded = (
-        db.query(func.count(Episode.id))
-        .filter(
-            Episode.feed_id.in_(all_ids),
-            Episode.status != "downloaded",
-            Episode.played.is_(True),
-            Episode.hidden.is_(False),
-        )
-        .scalar() or 0
-    )
+    unplayed = sum(_unplayed_by_feed(all_ids, db, user.id).values())
+    partially_played = sum(_partially_played_by_feed(all_ids, db, user.id).values())
+    played_not_downloaded = sum(_played_not_downloaded_by_feed(all_ids, db, user.id).values())
 
     return FeedStatsOut(
         episodes_by_year=episodes_by_year,

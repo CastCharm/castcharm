@@ -26,6 +26,8 @@ Router.register("/playlists/:id", viewPlaylistDetail);
 Router.register("/settings", viewSettings);
 Router.register("/stats", viewStats);
 Router.register("/logs", viewLogs);
+Router.register("/users", viewUsers);
+Router.register("/users/:id", viewUserDetail);
 
 // Initialize persistent audio player
 Player.init();
@@ -63,6 +65,7 @@ function _clearAppStorage() {
 async function _bootApp() {
   try {
     const auth = await API.getAuthStatus();
+    window._auth = auth;
 
     if (!auth.setup_complete) {
       // Redirect to root so the URL is clean during setup
@@ -84,6 +87,13 @@ async function _bootApp() {
       return;
     }
 
+    if (auth.must_change_password && auth.auth_method === "session") {
+      // A temporary password from the admin opens nothing else on the server.
+      applyTheme(localStorage.getItem("cc_theme") || "midnight");
+      showPasswordOverlay();
+      return;
+    }
+
     // Normal app boot
     _startApp();
   } catch (_) {
@@ -102,35 +112,53 @@ function _startApp() {
     applyTheme(theme);
     Player.setThreshold(s.auto_played_threshold ?? 95);
     window._appTimezone = s.timezone || "UTC";
-    // Show/hide logout button based on auth state
-    _updateAuthNav(s);
   }).catch(() => {});
+  // Show/hide logout button and the admin-only Users tab based on auth state
+  _updateAuthNav(window._auth);
   startStatusPolling();
   Router.handle();
 }
 
-function _updateAuthNav(settings) {
-  API.getAuthStatus().then((auth) => {
-    const slot = document.getElementById("logout-slot");
-    if (!slot) return;
-    if (!auth.auth_enabled) { slot.innerHTML = ""; return; }
-    if (document.getElementById("logout-btn")) return;
-    const btn = document.createElement("button");
-    btn.id        = "logout-btn";
-    btn.type      = "button";
-    btn.className = "nav-item";
-    btn.style.cssText = "width:100%;border:none;background:none;cursor:pointer;border-bottom:1px solid var(--border);padding-bottom:10px;border-radius:0";
-    btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-      <polyline points="16 17 21 12 16 7"/>
-      <line x1="21" y1="12" x2="9" y2="12"/>
-    </svg>Log Out`;
-    btn.onclick = async () => {
-      await API.logout().catch(() => {});
-      window.location.reload();
-    };
-    slot.appendChild(btn);
-  }).catch(() => {});
+function _updateAuthNav(auth) {
+  const slot = document.getElementById("logout-slot");
+  const nav = document.getElementById("nav");
+  if (!slot || !nav) return;
+  const admin = !!auth && auth.auth_enabled && auth.role === "admin";
+  // The server log is admin-only (it names every account's podcasts and logins).
+  const logsItem = nav.querySelector('[data-view="logs"]');
+  if (logsItem) logsItem.style.display = (!auth || !auth.auth_enabled || admin) ? "" : "none";
+  const usersItem = document.getElementById("nav-users");
+  if (admin && !usersItem) {
+    const a = document.createElement("a");
+    a.id = "nav-users";
+    a.className = "nav-item";
+    a.dataset.view = "users";
+    a.href = "#/users";
+    a.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>
+      <path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+    </svg>Users`;
+    nav.insertBefore(a, nav.querySelector('[data-view="settings"]'));
+  } else if (!admin && usersItem) {
+    usersItem.remove();
+  }
+  if (!auth || !auth.auth_enabled) { slot.innerHTML = ""; return; }
+  if (document.getElementById("logout-btn")) return;
+  const btn = document.createElement("button");
+  btn.id        = "logout-btn";
+  btn.type      = "button";
+  btn.className = "nav-item";
+  btn.style.cssText = "width:100%;border:none;background:none;cursor:pointer;border-bottom:1px solid var(--border);padding-bottom:10px;border-radius:0";
+  btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+    <polyline points="16 17 21 12 16 7"/>
+    <line x1="21" y1="12" x2="9" y2="12"/>
+  </svg>Log Out<span style="margin-left:auto;font-size:11px;color:var(--text-3);font-weight:400;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="Signed in as ${escHTML(auth.username || "")}">${escHTML(auth.username || "")}</span>`;
+  btn.onclick = async () => {
+    await API.logout().catch(() => {});
+    window.location.reload();
+  };
+  slot.appendChild(btn);
 }
 
 _bootApp();
@@ -156,7 +184,8 @@ document.addEventListener("keydown", (e) => {
     case "3": Router.navigate("/downloads"); break;
     case "4": Router.navigate("/settings"); break;
     case "5": Router.navigate("/stats"); break;
-    case "6": Router.navigate("/logs"); break;
+    case "6": if (isAdmin()) Router.navigate("/logs"); break;
+    case "7": if (isAdmin() && window._auth?.auth_enabled) Router.navigate("/users"); break;
     case " ":
       if (Player.currentId() !== null) { e.preventDefault(); Player.togglePause(); }
       break;

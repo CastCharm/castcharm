@@ -43,6 +43,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
 # the castcharm user before executing the CMD.
 ENTRYPOINT ["/entrypoint.sh"]
 
-# --proxy-headers: trust X-Forwarded-* headers from an upstream reverse proxy.
-# Remove this flag if you are running without a reverse proxy in front.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
+# Proxy headers are handled inside the app (app/auth.py), trusting only
+# loopback and CASTCHARM_TRUSTED_PROXIES; uvicorn's own handling is turned off.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

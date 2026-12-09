@@ -1,13 +1,11 @@
 """Notifications: message shape, senders (no network), settings guards, collector."""
 import json
-import threading
 
 import httpx
 import pytest
 
 from app import notifications as N
-from app.auth import hash_password
-from app.models import Episode, Feed, GlobalSettings
+from app.models import Episode, Feed
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -35,16 +33,8 @@ def _no_network(monkeypatch):
 
 
 def _enable_login(client, password="correct horse"):
-    import app.database as adb
-    db = adb.SessionLocal()
-    try:
-        gs = db.query(GlobalSettings).first()
-        gs.auth_enabled, gs.auth_username, gs.auth_password_hash = True, "admin", hash_password(password)
-        db.commit()
-    finally:
-        db.close()
-    r = client.post("/api/auth/login", json={"username": "admin", "password": password})
-    assert r.status_code == 200, r.text
+    from tests.helpers import enable_login
+    enable_login(client, password=password)
 
 
 # ── message ──────────────────────────────────────────────────────────────────
@@ -188,7 +178,8 @@ def test_collector_batches_into_one_message(client, monkeypatch):
     import app.database as adb
     db = adb.SessionLocal()
     try:
-        f = Feed(title="Show", url="manual:n", initial_sync_complete=True)
+        from tests.conftest import admin_id
+        f = Feed(owner_id=admin_id(), title="Show", url="manual:n", initial_sync_complete=True)
         db.add(f); db.commit()
         ids = []
         # Mixed statuses on purpose: auto-download moves new episodes to

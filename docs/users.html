@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Users &amp; sharing — CastCharm</title>
+  <meta name="description" content="Accounts, permissions and podcast sharing in CastCharm." />
+  <link rel="stylesheet" href="style.css" />
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+</head>
+<body>
+
+  <!-- Nav -->
+  <nav class="site-nav">
+    <button class="hamburger" id="hamburger" aria-label="Toggle menu" aria-expanded="false">
+      <span></span><span></span><span></span>
+    </button>
+    <a class="nav-logo" href="index.html">
+      <img src="assets/icon.svg" alt="CastCharm icon" />
+      <span class="nav-logo-text">CastCharm</span>
+    </a>
+    <div class="nav-links" id="nav-links">
+      <a class="nav-link" href="index.html">Home</a>
+      <a class="nav-link" href="install.html">Install</a>
+      <a class="nav-link" href="android.html">Android</a>
+      <a class="nav-link active" href="users.html">Users</a>
+      <a class="nav-link" href="screenshots.html">Screenshots</a>
+      <a class="nav-link" href="privacy.html">Privacy</a>
+      <a class="nav-link nav-link-mobile-only" href="https://github.com/CastCharm/castcharm" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+    <div class="nav-right">
+      <a class="btn btn-ghost btn-sm" href="https://github.com/CastCharm/castcharm" target="_blank" rel="noopener">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.477 2 2 6.477 2 12c0 4.418 2.865 8.166 6.839 9.489.5.092.682-.217.682-.482 0-.237-.009-.868-.013-1.703-2.782.604-3.369-1.342-3.369-1.342-.454-1.155-1.11-1.463-1.11-1.463-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.578 9.578 0 0 1 12 6.836a9.59 9.59 0 0 1 2.504.337c1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.202 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.578.688.48C19.138 20.163 22 16.418 22 12c0-5.523-4.477-10-10-10z"/></svg>
+        GitHub
+      </a>
+    </div>
+  </nav>
+
+  <div class="content-wrap">
+    <div class="content-page">
+
+      <h1>Users &amp; sharing</h1>
+      <p class="page-meta">One server, several people · each with their own library, progress and settings</p>
+
+      <h2>Who this is for</h2>
+      <p>
+        A household or a few friends on one CastCharm server. Each person signs in as themselves,
+        follows their own podcasts, keeps their own listening progress and settings, and can share
+        a podcast with someone else so it is not downloaded twice. A single-person install does not
+        change at all: if you never turn login on, the server simply runs as one admin, exactly as before.
+      </p>
+
+      <h2>Roles</h2>
+      <ul>
+        <li><strong>Admin</strong> — manages accounts on the <strong>Users</strong> page and can read any
+          account's statistics, sign-in history and the server log. The account the setup wizard creates is the
+          <em>primary admin</em>; it cannot be deleted or demoted, its library lives at the root of the
+          download folder (so an upgraded library stays where it is), and it alone changes instance-wide
+          settings (download path, timezone, scheduling, notifications). Other admins manage accounts but
+          keep only their own personal settings. One admin can reset a <em>user's</em> password or create a
+          key for a user's device (and so, in effect, act as that user), but never for another admin; only
+          the primary admin can unlock or reset another admin. Only admins may follow podcasts hosted on the
+          server's own network; other accounts are limited to public hosts, and custom artwork must always
+          come from a public host.</li>
+        <li><strong>User</strong> — everyone else. Their library, playlists, progress and preferences are their
+          own. The admin cannot open another account's podcasts or episodes: only its stats and account details.</li>
+      </ul>
+
+      <h2>Permissions you grant per account</h2>
+      <p>Both are off for a new account and switched on by an admin on the Users page.</p>
+      <ul>
+        <li><strong>Can create API keys</strong> — lets the person enrol the Android app and scripts themselves.
+          A key can do exactly what the account can do, never more. An admin can also create a key on
+          someone's behalf from their account page.</li>
+        <li><strong>Can import from server folders</strong> — lets the person use the file importer, confined to
+          their own folder. Nobody, the admin included, imports from another account's folder.</li>
+      </ul>
+      <div class="callout">
+        A new account created with a temporary password is asked to replace it at first sign-in; until then it
+        can do nothing else. Resetting someone's password signs them out everywhere and, unless you untick
+        the box, revokes their API keys too. Ten wrong passwords in a row lock an
+        account for fifteen minutes against the address that guessed; the account's owner still gets in from
+        their own device with the right password, and an admin can clear the lock early.
+      </div>
+
+      <h2>Sharing a podcast</h2>
+      <p>
+        On a podcast's page, the owner has a <strong>Sharing</strong> panel. Pick a person and press
+        <strong>Share</strong>. By default they can <em>listen, but not touch</em>: they see the episodes,
+        play them, keep their own progress and add them to their own playlists, and that is all.
+        Tick a box to let them do more:
+      </p>
+      <style>
+        .perm-table { border-collapse: collapse; margin: 12px 0 18px; }
+        .perm-table th, .perm-table td { text-align: left; vertical-align: top; padding: 7px 14px 7px 0; border-bottom: 1px solid rgba(127,127,127,0.25); }
+        .perm-table th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; }
+      </style>
+      <table class="perm-table">
+        <thead><tr><th>Box</th><th>What it allows</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Download</strong></td><td>Queue and cancel downloads (the files land in the owner's folder).</td></tr>
+          <tr><td><strong>Files</strong></td><td>Delete files, apply renames, run cleanup.</td></tr>
+          <tr><td><strong>Details</strong></td><td>Titles, episode numbers, artwork, ID3 tags, hiding episodes.</td></tr>
+          <tr><td><strong>Settings</strong></td><td>Feed settings, sync, pause, unlinking supplementary feeds.</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Only the owner can delete the podcast, change its URL, change who it is shared with, add a
+        supplementary feed, or import files or a feed file into it — those are never delegated, not even to
+        an admin. The person it is shared with sees a
+        <em>Shared by</em> badge, a one-line summary of what they may do, and only the buttons that apply.
+        Their delete button becomes <strong>Remove from my library</strong>, which takes the podcast out of
+        their view and leaves the owner's files alone.
+      </p>
+
+      <h2>What happens when…</h2>
+      <ul>
+        <li><strong>…the owner stops sharing</strong> — the other person loses the podcast, together with their
+          playlist entries and listening progress for it. Sharing again later starts fresh.</li>
+        <li><strong>…the owner deletes the podcast</strong> — everyone it was shared with loses it too.</li>
+        <li><strong>…an account is deleted</strong> — its podcasts, playlists, progress, sessions and keys go; podcasts
+          it shared disappear for the others. The admin chooses whether its downloaded files are deleted as well;
+          kept files are moved to <code>users/&lt;name&gt; (deleted …)</code> so a later account with the same
+          name starts empty.</li>
+        <li><strong>…two people follow the same show separately</strong> — they get two copies, each in their own folder.
+          Sharing one copy avoids the duplicate download.</li>
+        <li><strong>…auto-cleanup runs</strong> — a podcast's files follow its owner's cleanup settings and the owner's
+          played state. Someone it is shared with can't then play an episode whose file is gone (the podcast's own
+          links stay private to its owner, since paid feeds put the subscriber's token in them); with the
+          <strong>Download</strong> box they can download it again.</li>
+      </ul>
+
+      <h2>Where files live</h2>
+      <p>The download folder is laid out so nobody's files sit in anybody else's way:</p>
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-dots"><span></span><span></span><span></span></div>
+          <span>downloads/</span>
+        </div>
+        <pre>downloads/
+├── Some Podcast/            <span class="comment"># the primary admin's library, as before</span>
+│   └── 2026/…
+├── castcharm-export.opml
+└── users/
+    ├── alice/
+    │   ├── Some Podcast/    <span class="comment"># alice's own copy, if she follows it too</span>
+    │   └── castcharm-export.opml
+    └── bob/
+        └── …</pre>
+      </div>
+      <p>
+        Usernames are also folder names, so they are limited to letters, digits, dots, underscores and
+        hyphens, and cannot be changed after the account is created. A podcast the admin happens to call
+        “users” is filed as “users (podcast)”.
+      </p>
+
+      <h2>Upgrading an existing server</h2>
+      <p>
+        Nothing moves on disk. The username and password you already had become the primary admin,
+        every podcast, playlist and API key becomes that account's, and the Android app keeps working
+        with its existing key. If login was never turned on, nothing changes: the server keeps running
+        as one admin, and the Users page appears once you enable login under
+        <strong>Settings → Account</strong>.
+      </p>
+      <p>
+        Going back to an older image works, with three differences: everyone signs in again; only API keys
+        that existed before the upgrade still work there (keys made since, for any account, don't); and the
+        older version knows nothing about accounts, so the primary admin sees every account's podcasts as
+        their own until you upgrade again.
+      </p>
+
+      <h2>What each account can reach</h2>
+      <ul>
+        <li>A podcast, its episodes, files, artwork and statistics are visible only to its owner and the
+          people it is shared with. To everyone else they don't exist: the server answers “not found”, never
+          “not allowed”.</li>
+        <li>Each account's files stay in its own folder. Imports read only from your own folder (admins: from
+          anywhere on the server except other accounts' folders), and the server never follows a link that
+          leads out of an account's folder.</li>
+        <li>An API key does exactly what its account can do. Keys can't make more keys, change passwords,
+          share podcasts or manage accounts: those need the web UI.</li>
+        <li>Fetching feeds and artwork never reaches the server's own network unless an admin asked for it,
+          and every download has a size limit (<code>CASTCHARM_MAX_DOWNLOAD_MB</code>) and stops before the disk
+          fills (<code>CASTCHARM_MIN_FREE_MB</code>).</li>
+      </ul>
+
+      <h2>Android</h2>
+      <p>
+        Sign in with your own username and password; the app enrols its own key if your account is allowed
+        to create keys, otherwise an admin can create one for your device on your account page. Podcasts
+        shared with you show up like any other. If you try something your share does not allow, the app
+        shows an error and nothing changes.
+      </p>
+
+      <h2>OPML</h2>
+      <p>The OPML export lists the podcasts you own. Shared podcasts are the owner's subscriptions and are not included.</p>
+
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <span>© <span id="copy-year"></span> CastCharm</span>
+    <div class="footer-links">
+      <a href="index.html">Home</a>
+      <a href="android.html">Android</a>
+      <a href="users.html">Users &amp; sharing</a>
+      <a href="privacy.html">Privacy Policy</a>
+      <a href="https://github.com/CastCharm/castcharm" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/CastCharm/castcharm/issues" target="_blank" rel="noopener">Issues</a>
+    </div>
+  </footer>
+  <script>
+    const start = 2026, now = new Date().getFullYear();
+    document.getElementById("copy-year").textContent = now > start ? start + "–" + now : start;
+
+    const hamburger = document.getElementById("hamburger");
+    const navLinks  = document.getElementById("nav-links");
+    hamburger.addEventListener("click", function () {
+      const open = navLinks.classList.toggle("open");
+      hamburger.classList.toggle("open", open);
+      hamburger.setAttribute("aria-expanded", open);
+    });
+    navLinks.querySelectorAll("a").forEach(function (a) {
+      a.addEventListener("click", function () {
+        navLinks.classList.remove("open");
+        hamburger.classList.remove("open");
+        hamburger.setAttribute("aria-expanded", "false");
+      });
+    });
+  </script>
+
+</body>
+</html>

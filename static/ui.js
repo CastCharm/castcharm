@@ -486,7 +486,8 @@ const _PODCAST_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 function _safeImgUrl(url) {
   if (!url) return "";
   const s = url.trim();
-  if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("/") || s.startsWith("data:image/")) return s;
+  // Attribute-escaped too: every caller drops the result straight into src="…".
+  if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("/") || s.startsWith("data:image/")) return escHTML(s);
   return "";
 }
 
@@ -648,13 +649,18 @@ function animateEnter(el) {
 
 // ── Shared escape helpers ───────────────────────────────────────────────────
 
-function escHTML(s) {
-  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+// The signed-in account, as /api/auth/status reported it at boot (main.js
+// keeps it fresh). With login off everyone is the admin.
+function isAdmin() {
+  const a = window._auth;
+  return !a || !a.auth_enabled || a.role === "admin";
 }
 
-function escJS(s) {
-  return String(s ?? "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+// Everything a feed, a user or another account supplies goes through this
+// before it reaches innerHTML, attribute values included.
+function escHTML(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 // ── Shared "Sync All Feeds" button wiring ───────────────────────────────────

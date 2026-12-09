@@ -12,13 +12,21 @@ async function viewSettings() {
     API.getApiKeys(),
   ]);
 
+  // Who is looking: the primary admin sees the instance-wide panels too;
+  // everyone else, other admins included, sees only what is theirs (the
+  // server refuses the rest anyway). With login off, that is the root admin.
+  const admin = !authStatus.auth_enabled || !!authStatus.is_root_admin;
+  const perms = authStatus.permissions || {};
+  const canKeys = admin || !!perms.can_create_api_keys;
+  const adminOnly = (html) => (admin ? html : "");
+
   const content = document.getElementById("content");
   content.innerHTML = `
     <div class="page" style="max-width:700px">
       <div class="page-header">
         <div>
           <div class="page-title">Settings</div>
-          <div class="page-subtitle">Global defaults — overridable per-feed</div>
+          <div class="page-subtitle">${admin ? "Global defaults — overridable per-feed" : "Your preferences — overridable per-feed"}</div>
         </div>
       </div>
 
@@ -63,6 +71,7 @@ async function viewSettings() {
         </div>
 
         <!-- Storage -->
+        ${adminOnly(`
         <div class="panel open" id="panel-storage">
           <div class="panel-header" data-action="toggle-panel" data-panel="panel-storage">
             <div class="panel-header-title">
@@ -85,8 +94,29 @@ async function viewSettings() {
                      min="1" max="10" value="${settings.max_concurrent_downloads}" data-numeric="1"
                      style="max-width:120px" />
             </div>
-            <hr style="border:none;border-top:1px solid var(--border);margin:4px 0 16px" />
-            <div class="form-section-label">Auto-cleanup</div>
+            <div class="form-group">
+              <label class="form-label">Max Log Entries</label>
+              <input class="form-control" name="log_max_entries" type="number"
+                     min="50" max="10000" value="${settings.log_max_entries ?? 500}" data-numeric="1"
+                     style="max-width:120px" />
+              <div class="form-hint">Maximum number of log lines kept in memory. Older entries are dropped when the limit is reached.</div>
+            </div>
+          </div>
+        </div>
+        `)}
+
+        <!-- Auto-cleanup (each account's own policy, for its own files) -->
+        <div class="panel open" id="panel-autoclean">
+          <div class="panel-header" data-action="toggle-panel" data-panel="panel-autoclean">
+            <div class="panel-header-title">
+              ${svg('<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>', 'width="16" height="16"')}
+              Auto-cleanup
+            </div>
+            <svg class="panel-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+          </div>
+          <div class="panel-body">
 
             ${toggle("Enable auto-cleanup", "autoclean_enabled",
               settings.autoclean_enabled ?? false,
@@ -129,13 +159,15 @@ async function viewSettings() {
                 </div>
               </div>
 
+              ${admin ? `
               <div class="form-group" style="margin-left:40px">
                 <label class="form-label">Run time</label>
                 <input class="form-control" name="autoclean_time" type="time"
                        value="${settings.autoclean_time || "02:00"}"
                        style="max-width:140px" />
-                <div class="form-hint">Cleanup runs once per day at this time (in your configured timezone). If the app restarts after this time, the next run will be the following day.</div>
-              </div>
+                <div class="form-hint">Cleanup runs once per day at this time for every account that has it on (in the server's timezone). If the app restarts after this time, the next run will be the following day.</div>
+              </div>` : `
+              <div class="form-hint" style="margin-left:40px;margin-bottom:12px">Runs once a day at a time the admin sets.</div>`}
 
               <div style="margin-left:40px;margin-bottom:12px">
                 <button type="button" class="btn btn-ghost btn-sm" id="btn-run-autoclean-now"
@@ -146,13 +178,6 @@ async function viewSettings() {
               </div>
             </div>
 
-            <div class="form-group">
-              <label class="form-label">Max Log Entries</label>
-              <input class="form-control" name="log_max_entries" type="number"
-                     min="50" max="10000" value="${settings.log_max_entries ?? 500}" data-numeric="1"
-                     style="max-width:120px" />
-              <div class="form-hint">Maximum number of log lines kept in memory. Older entries are dropped when the limit is reached.</div>
-            </div>
           </div>
         </div>
 
@@ -168,6 +193,7 @@ async function viewSettings() {
             </svg>
           </div>
           <div class="panel-body">
+            ${adminOnly(`
             <div class="form-group">
               <label class="form-label">Timezone</label>
               <div class="tz-combo">
@@ -177,8 +203,9 @@ async function viewSettings() {
                        placeholder="Search timezones…" />
                 <div class="tz-dropdown" id="settings-tz-dropdown"></div>
               </div>
-              <div class="form-hint" style="margin-top:4px">Used for date prefixes in filenames and year-based folder organization.</div>
+              <div class="form-hint" style="margin-top:4px">Used for date prefixes in filenames, year-based folder organization and scheduled times, for every account.</div>
             </div>
+            `)}
 
             ${toggle("Date prefix in filename (YYYY-MM-DD)", "filename_date_prefix",
               settings.filename_date_prefix,
@@ -217,6 +244,9 @@ async function viewSettings() {
                      style="max-width:120px" />
               <div class="form-hint">Mark an episode as played when this % of its duration has been listened to. Set to 0 to only mark played when the audio ends naturally. Default: 95%.</div>
             </div>
+            ${toggle("Auto-download new episodes", "auto_download_new",
+              settings.auto_download_new,
+              "Automatically queue new episodes of your podcasts for download when first detected (does not apply to the initial import when a feed is added). Each podcast can override this.")}
             ${toggle("Listen to new podcasts in chronological order", "default_play_order_oldest",
               (settings.default_play_order || "oldest") === "oldest",
               "How Play behaves on any podcast you haven't set individually. On: start at the oldest episode and continue in order, like a story. Off: start with the newest episode. Each podcast can override this in its own settings.")}
@@ -225,6 +255,7 @@ async function viewSettings() {
         </div>
 
         <!-- Scheduling -->
+        ${adminOnly(`
         <div class="panel open" id="panel-schedule">
           <div class="panel-header" data-action="toggle-panel" data-panel="panel-schedule">
             <div class="panel-header-title">
@@ -270,10 +301,6 @@ async function viewSettings() {
                      style="max-width:120px" />
               <div class="form-hint">Maximum number of RSS entries to inspect on each routine sync. Set to 0 for unlimited. Has no effect on the initial sync when a feed is first added, or when importing from XML. Default: 50.</div>
             </div>
-
-            ${toggle("Auto-download new episodes", "auto_download_new",
-              settings.auto_download_new,
-              "Automatically queue new episodes for download when first detected (does not apply to the initial import when a feed is added.")}
 
             <hr style="border:none;border-top:1px solid var(--border);margin:16px 0" />
 
@@ -332,9 +359,10 @@ async function viewSettings() {
 
           </div>
         </div>
+        `)}
 
-        <!-- Default ID3 mapping -->
         <!-- Notifications -->
+        ${adminOnly(`
         <div class="panel" id="panel-notify">
           <div class="panel-header" data-action="toggle-panel" data-panel="panel-notify">
             <div class="panel-header-title">
@@ -385,12 +413,13 @@ async function viewSettings() {
             <button type="button" class="btn btn-ghost btn-sm" id="btn-notify-test" data-action="notify-test">Send test message</button>
             ` : `
             <div class="form-hint">
-              Notifications need login to be turned on (see <strong>Security</strong> below), so that
+              Notifications need login to be turned on (see <strong>Account</strong> below), so that
               only you can choose where this server sends messages.
             </div>
             `}
           </div>
         </div>
+        `)}
 
         <div class="panel" id="panel-id3">
           <div class="panel-header" data-action="toggle-panel" data-panel="panel-id3">
@@ -435,12 +464,12 @@ async function viewSettings() {
           </div>
         </div>
 
-        <!-- Security -->
-        <div class="panel" id="panel-security">
+        <!-- Account -->
+        <div class="panel${authStatus.must_change_password ? " open" : ""}" id="panel-security">
           <div class="panel-header" data-action="toggle-panel" data-panel="panel-security">
             <div class="panel-header-title">
               ${svg('<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>', 'width="16" height="16"')}
-              Security
+              Account
             </div>
             <svg class="panel-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polyline points="6 9 12 15 18 9"/>
@@ -449,8 +478,12 @@ async function viewSettings() {
           <div class="panel-body">
             ${authStatus.auth_enabled ? `
               <p style="color:var(--text-2);font-size:13px;margin-bottom:16px">
-                Login is <strong style="color:var(--success)">enabled</strong>.
-                Change your credentials below, or disable login entirely.
+                Signed in as <strong>${escHTML(authStatus.username || "")}</strong>
+                (${authStatus.role === "admin" ? "admin" : "user"}).
+                ${authStatus.must_change_password
+                  ? `<span style="color:var(--warning)">You're using a temporary password — set your own below.</span>`
+                  : admin ? "Change your password below, or disable login entirely. Other people's accounts are managed on the <a href=\"#/users\" data-action=\"navigate\" data-path=\"/users\" style=\"color:var(--primary)\">Users</a> page."
+                          : "Change your password below."}
               </p>
               <div class="form-group">
                 <label class="form-label">Current Password</label>
@@ -458,11 +491,13 @@ async function viewSettings() {
                        autocomplete="current-password" style="max-width:300px"
                        placeholder="Required to make changes" />
               </div>
+              ${admin ? `
               <div class="form-group">
-                <label class="form-label">New Username</label>
+                <label class="form-label">Username</label>
                 <input class="form-control" id="sec-new-user" type="text"
-                       autocomplete="username" style="max-width:300px" />
-              </div>
+                       autocomplete="username" style="max-width:300px"
+                       value="${escHTML(authStatus.username || "")}" />
+              </div>` : `<input type="hidden" id="sec-new-user" value="${escHTML(authStatus.username || "")}" />`}
               <div class="form-group">
                 <label class="form-label">New Password</label>
                 <input class="form-control" id="sec-new-pw" type="password"
@@ -498,17 +533,19 @@ async function viewSettings() {
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button type="button" class="btn btn-primary" data-action="sec-update-credentials">
-                  Update Credentials
+                  ${admin ? "Update Credentials" : "Change Password"}
                 </button>
+                ${admin ? `
                 <button type="button" class="btn btn-ghost" style="color:var(--error)"
                         data-action="sec-disable-auth">
                   Disable Login
-                </button>
+                </button>` : ""}
               </div>
             ` : `
               <p style="color:var(--text-2);font-size:13px;margin-bottom:16px">
                 Login is <strong style="color:var(--text-3)">disabled</strong>.
-                Set up a username and password to restrict access to this instance.
+                Create the admin account to restrict access to this instance; you can
+                add other people under Users afterwards.
               </p>
               <div class="form-group">
                 <label class="form-label">Username</label>
@@ -526,6 +563,17 @@ async function viewSettings() {
                 <input class="form-control" id="sec-confirm-pw" type="password"
                        autocomplete="new-password" style="max-width:300px" />
               </div>
+              ${apiKeys.length ? `
+              <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;color:var(--text-2);font-size:13px;margin-bottom:16px;max-width:520px">
+                <input type="checkbox" id="sec-enable-revoke-keys" checked style="margin-top:3px;flex-shrink:0" />
+                <span>
+                  <strong style="color:var(--text)">Revoke the existing API keys</strong><br>
+                  <span style="color:var(--text-3);font-size:12px">
+                    While login is off, anyone who can reach this instance can create one, and it would keep
+                    working after login is on. Devices you use sign in again afterwards.
+                  </span>
+                </span>
+              </label>` : ""}
               <button type="button" class="btn btn-primary" data-action="sec-enable-auth">
                 Enable Login
               </button>
@@ -550,28 +598,30 @@ async function viewSettings() {
               Full reference at <a href="/api/docs" target="_blank" rel="noopener" style="color:var(--primary)">/api/docs</a>.
             </p>
 
+            ${adminOnly(`
             ${toggle("Enable external API access", "api_enabled",
               settings.api_enabled ?? true,
-              "API keys are rejected while this is off. Remember to press Save Settings after changing it.")}
+              "API keys are rejected while this is off — everyone's. Remember to press Save Settings after changing it.")}
 
             <div id="api-disable-warning" class="form-hint"
                  style="display:none;color:var(--error);border:1px solid var(--error);
                         border-radius:8px;padding:10px 12px;margin:-4px 0 16px"></div>
+            `)}
 
             ${authStatus.auth_enabled ? "" : `
               <div class="form-hint" style="color:var(--warning);margin-bottom:16px">
                 ⚠ Login is disabled, so this whole instance is already reachable by
                 anyone who can connect to it — with or without a key. Enable login
-                under Security if you want API keys to actually restrict access.
+                under Account if you want API keys to actually restrict access.
               </div>
             `}
 
             <hr style="border:none;border-top:1px solid var(--border);margin:4px 0 16px" />
-            <div class="form-section-label">Keys</div>
+            <div class="form-section-label">Your keys</div>
             <div class="form-hint" style="margin-bottom:10px">
               Give each device or script its own key, so you can revoke one without
-              disturbing the others. Every key has full access, including deleting
-              downloaded files.
+              disturbing the others. A key can do exactly what your account can do,
+              including deleting downloaded files.
             </div>
 
             <div id="api-key-list" style="overflow-x:auto;margin-bottom:12px">
@@ -579,10 +629,11 @@ async function viewSettings() {
             </div>
 
             <div style="display:flex;gap:8px;flex-wrap:wrap">
+              ${canKeys ? `
               <button type="button" class="btn btn-ghost btn-sm" data-action="api-key-generate">
                 ${svg('<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>')}
                 Generate new key
-              </button>
+              </button>` : `<div class="form-hint">Ask your admin to allow API keys for your account.</div>`}
               <button type="button" class="btn btn-ghost btn-sm" data-action="api-key-purge-unused"
                       title="Revoke keys that have never been used, or haven't been used in a while">
                 ${svg('<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>')}
@@ -600,8 +651,8 @@ async function viewSettings() {
 
   const form = document.getElementById("global-settings-form");
 
-  // Populate timezone selector
-  _initSettingsTzSelect(settings.timezone || "UTC");
+  // Populate timezone selector (admins only; the field is instance-wide)
+  if (document.getElementById("settings-tz-input")) _initSettingsTzSelect(settings.timezone || "UTC");
 
   // Wire toggle visibility for scheduling sub-sections
   _wireToggleVisibility(form, "scheduled_sync_enabled", "daily-sync-cfg", "interval-sync-cfg");
@@ -652,6 +703,12 @@ async function viewSettings() {
     paint();
   }
 
+  // Only these go to the server for a non-admin account (its own settings);
+  // the server refuses anything else with a 422 that names the field.
+  const USER_SETTING_KEYS = ["theme", "show_suggested_listening", "episode_page_size", "auto_played_threshold",
+    "default_play_order", "filename_date_prefix", "filename_episode_number", "organize_by_year", "save_xml",
+    "auto_download_new", "autoclean_enabled", "autoclean_mode", "keep_latest", "keep_unplayed", "default_id3_mapping"];
+
   // Expose save logic so the navigation guard can call it programmatically
   window._settingsSave = async function() {
     const raw = collectForm(form);
@@ -682,7 +739,7 @@ async function viewSettings() {
       return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
     };
 
-    const payload = {
+    let payload = {
       download_path: raw.download_path,
       check_interval: clamp(raw.check_interval, 1, 527040, 60),
       max_concurrent_downloads: clamp(raw.max_concurrent_downloads, 1, 16, 2),
@@ -729,6 +786,9 @@ async function viewSettings() {
       download_window_end: raw.download_window_end || "06:00",
       api_enabled: raw.api_enabled ?? false,
     };
+    if (!admin) {
+      payload = Object.fromEntries(Object.entries(payload).filter(([k]) => USER_SETTING_KEYS.includes(k)));
+    }
     try {
       await API.putSettings(payload);
       Player.setThreshold(payload.auto_played_threshold);
@@ -892,9 +952,13 @@ window._secEnableAuth = async function() {
   if (newPw.length < 8) { Toast.error("Password must be at least 8 characters"); return; }
   if (newPw !== confirmPw) { Toast.error("Passwords do not match"); return; }
   try {
-    await API.updateCredentials("", newUser, newPw);
+    await API.updateCredentials("", newUser, newPw, {
+      revoke_all_api_keys: !!document.getElementById("sec-enable-revoke-keys")?.checked,
+    });
     Toast.success("Login enabled");
-    // Re-render settings so the panel reflects the new auth state
+    // The account, the nav (Users tab, Log Out) and every page's idea of
+    // who is signed in all change with this.
+    try { window._auth = await API.getAuthStatus(); _updateAuthNav(window._auth); } catch (_) {}
     viewSettings();
   } catch (err) { Toast.error(err.message); }
 };
@@ -952,6 +1016,7 @@ window._secDoDisable = async function() {
     await API.disableAuth(username, password);
     Modal.close();
     Toast.success("Login disabled");
+    try { window._auth = await API.getAuthStatus(); _updateAuthNav(window._auth); } catch (_) {}
     viewSettings();
   } catch (err) {
     // Kept in the dialog rather than a toast that outlives it — a wrong password

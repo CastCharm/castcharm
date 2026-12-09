@@ -11,7 +11,41 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.database import Base  # noqa: E402
 from app import models  # noqa: E402,F401
-from app.models import Episode, Feed, GlobalSettings  # noqa: E402
+from app.models import Episode, Feed, GlobalSettings, User, UserSettings  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch):
+    """Tests never touch the network. Host names under the reserved test
+    domains (.test, .example, example.com) resolve to one public address, so
+    the SSRF guard treats them as an ordinary internet host; any other name
+    fails to resolve, and any outbound connection fails, loudly."""
+    import ipaddress
+    import socket
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        name = (host or "").strip("[]").lower()
+        try:
+            ipaddress.ip_address(name)
+            return real_getaddrinfo(host, port, *args, **kwargs)   # a literal: no lookup
+        except ValueError:
+            pass
+        if name.endswith((".test", ".example", "example.com")):
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.215.14", port or 0))]
+        raise socket.gaierror(f"network disabled in tests (lookup of {host!r})")
+
+    def connect(self, address):
+        raise OSError(f"network disabled in tests (connect to {address!r})")
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect)
+
+
+# The root admin every library belongs to in the ORM-only fixtures (the real
+# app bootstraps it in the migration; see app/database.py).
+ADMIN_ID = 1
 
 
 @pytest.fixture()
@@ -23,6 +57,9 @@ def db(tmp_path):
     gs = GlobalSettings()
     gs.download_path = str(tmp_path / "downloads")
     s.add(gs)
+    s.add(User(id=ADMIN_ID, username="admin", role="admin", storage_root="",
+               can_create_api_keys=True, can_import=True))
+    s.add(UserSettings(user_id=ADMIN_ID))
     s.commit()
     try:
         yield s
@@ -33,7 +70,7 @@ def db(tmp_path):
 
 @pytest.fixture()
 def feed(db):
-    f = Feed(title="The Long Show", url="manual:test", filename_date_prefix=True,
+    f = Feed(owner_id=ADMIN_ID, title="The Long Show", url="manual:test", filename_date_prefix=True,
              filename_episode_number=True, organize_by_year=True)
     db.add(f)
     db.commit()
@@ -103,8 +140,26 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(adb, "SessionLocal", Session)
     monkeypatch.setattr(app.main, "SessionLocal", Session)
     monkeypatch.setattr(app.startup_scan, "SessionLocal", Session)
+    # The root admin's id is cached per process; every test gets a new database.
+    from app.users import reset_root_admin_cache
+    reset_root_admin_cache()
+    import app.auth as _auth
+    _auth._failure_log.clear()
+    _auth._account_failures.clear()
 
     from fastapi.testclient import TestClient
     with TestClient(app.main.app) as c:
         yield c
     engine.dispose()
+    reset_root_admin_cache()
+
+
+def admin_id():
+    """The root admin's id on the database behind the `client` fixture."""
+    import app.database as adb
+    from app.users import root_admin_id
+    db = adb.SessionLocal()
+    try:
+        return root_admin_id(db)
+    finally:
+        db.close()

@@ -259,9 +259,19 @@ async function viewDownloads() {
   }
 }
 
+// What this account may download: its own podcasts and shared ones that
+// carry the Download flag. No permissions object means the caller's own row.
+function _mayDownload(f) {
+  return !f.permissions || Object.keys(f.permissions).length === 0 || f.permissions.can_download !== false;
+}
+function _mayManageFiles(x) {
+  return !x.permissions || Object.keys(x.permissions).length === 0 || x.permissions.can_manage_files !== false;
+}
+
 function renderAvailableFeeds(feeds) {
-  const totalAvail = feeds.reduce((s, f) => s + f.available_count, 0);
-  const totalUnplayed = feeds.reduce((s, f) => s + (f.unplayed_available_count || 0), 0);
+  const dlFeeds = feeds.filter(_mayDownload);
+  const totalAvail = dlFeeds.reduce((s, f) => s + f.available_count, 0);
+  const totalUnplayed = dlFeeds.reduce((s, f) => s + (f.unplayed_available_count || 0), 0);
 
   const dlIcon = svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>');
   const caret = svg('<polyline points="6 9 12 15 18 9"/>');
@@ -307,7 +317,9 @@ function renderAvailableRow(f) {
   const dlIcon = svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>');
   const caret = svg('<polyline points="6 9 12 15 18 9"/>');
   const unplayed = f.unplayed_available_count || 0;
-  const actions = unplayed > 0
+  const actions = !_mayDownload(f)
+    ? `<span class="form-hint" title="The owner hasn't allowed downloads on this shared podcast">Shared · listen only</span>`
+    : unplayed > 0
     ? `<div class="ep-more-wrap" data-action="stop-prop">
         <button class="btn btn-primary btn-sm btn-split-main" data-action="dl-feed" data-feed-id="${f.id}" data-mode="unplayed">
           ${dlIcon} Unplayed (${unplayed})
@@ -868,25 +880,26 @@ function renderDLRow(ep) {
     : "";
 
   let actionBtn = "";
-  if ((ep.status === "pending" || ep.status === "failed") && ep.enclosure_url) {
+  const canDl = _mayDownload(ep);
+  if ((ep.status === "pending" || ep.status === "failed") && ep.has_enclosure && canDl) {
     actionBtn = `<button class="btn btn-ghost btn-sm" data-action="dl-queue" data-ep-id="${ep.id}">
       ${svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>')}
       Download
     </button>`;
-  } else if (ep.status === "queued" || ep.status === "downloading") {
+  } else if ((ep.status === "queued" || ep.status === "downloading") && canDl) {
     actionBtn = `<button class="btn btn-ghost btn-sm btn-icon" title="Cancel download" data-action="dl-cancel" data-ep-id="${ep.id}">
       ${svg('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')}
     </button>`;
-  } else if (ep.status === "failed") {
+  } else if (ep.status === "failed" && canDl) {
     actionBtn = `<div style="display:flex;gap:4px">
-      ${ep.enclosure_url ? `<button class="btn btn-ghost btn-sm" data-action="dl-queue" data-ep-id="${ep.id}" title="Retry">
+      ${ep.has_enclosure ? `<button class="btn btn-ghost btn-sm" data-action="dl-queue" data-ep-id="${ep.id}" title="Retry">
         ${svg('<polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-3.5"/>')}
       </button>` : ""}
       <button class="btn btn-ghost btn-sm btn-icon" data-action="dl-dismiss" data-ep-id="${ep.id}" title="Remove">
         ${svg('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')}
       </button>
     </div>`;
-  } else if (ep.status === "downloaded") {
+  } else if (ep.status === "downloaded" && _mayManageFiles(ep)) {
     actionBtn = `<button class="btn btn-danger btn-sm" data-action="dl-delete" data-ep-id="${ep.id}">
       ${svg('<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/>')}
       Delete
@@ -896,7 +909,7 @@ function renderDLRow(ep) {
   return `<div class="episode-item" id="dl-ep-${ep.id}" data-status="${ep.status}">
     <div class="episode-art">
       ${imgSrc
-        ? `<img src="${imgSrc}" alt="" loading="lazy" /><div class="episode-art-placeholder" style="display:none">${_PODCAST_SVG}</div>`
+        ? `<img src="${escHTML(imgSrc)}" alt="" loading="lazy" /><div class="episode-art-placeholder" style="display:none">${_PODCAST_SVG}</div>`
         : `<div class="episode-art-placeholder">${_PODCAST_SVG}</div>`}
     </div>
     <div class="episode-info">

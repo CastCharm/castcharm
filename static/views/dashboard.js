@@ -20,7 +20,7 @@ function _thumb(url) {
   const placeholder = `<div style="width:32px;height:32px;border-radius:6px;background:var(--bg-3);display:flex;align-items:center;justify-content:center;flex-shrink:0">${_PODCAST_SVG}</div>`;
   if (!url) return placeholder;
   const hidden = `<div style="width:32px;height:32px;border-radius:6px;background:var(--bg-3);display:none;align-items:center;justify-content:center;flex-shrink:0">${_PODCAST_SVG}</div>`;
-  return `<img src="${url}" style="width:32px;height:32px;border-radius:6px;object-fit:cover;flex-shrink:0" />${hidden}`;
+  return `<img src="${escHTML(url)}" style="width:32px;height:32px;border-radius:6px;object-fit:cover;flex-shrink:0" />${hidden}`;
 }
 
 function _miniPie(pct) {
