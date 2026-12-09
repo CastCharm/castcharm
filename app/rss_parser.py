@@ -6,6 +6,7 @@ import logging
 import re
 import unicodedata
 import urllib.request
+from urllib.parse import urlsplit
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -183,6 +184,47 @@ def _entry_image(entry) -> Optional[str]:
         if link.get("rel") == "enclosure" and link.get("type", "").startswith("image/"):
             return link.get("href")
     return None
+
+
+def _link_without_query(url: Optional[str]) -> Optional[str]:
+    return urlsplit(url)._replace(query="", fragment="").geturl() if url else None
+
+
+def _same_audio(url_a: Optional[str], len_a: Optional[int],
+                url_b: Optional[str], len_b: Optional[int]) -> bool:
+    """Whether two enclosures are the same audio file. The URL alone can't
+    say: private feeds re-sign their links on every fetch, putting a fresh
+    token in the query string or somewhere in the path. So it's the same file
+    if the link minus its ?query matches, or both declare the same size."""
+    base = _link_without_query(url_a)
+    return (base is not None and base == _link_without_query(url_b)) or (bool(len_a) and len_a == len_b)
+
+
+_EDIT_MARK = "--edit-"
+
+
+def _drop_false_edits(feed: Feed, db: Session) -> int:
+    """Remove "[edited]" copies that are really the same file as an earlier
+    version of the episode (made before _same_audio existed, by feeds whose
+    links rotate). Only copies never downloaded go; a file on disk stays."""
+    versions: dict[str, list[Episode]] = {}
+    for ep in (db.query(Episode).filter(Episode.feed_id == feed.id, Episode.guid.isnot(None))
+               .order_by(Episode.id).all()):
+        versions.setdefault(ep.guid.split(_EDIT_MARK, 1)[0], []).append(ep)
+    doomed = []
+    for eps in versions.values():
+        for i, ep in enumerate(eps):
+            if (_EDIT_MARK in ep.guid and not ep.file_path
+                    and ep.status in ("pending", "skipped", "failed", "queued")
+                    and any(_same_audio(ep.enclosure_url, ep.enclosure_length,
+                                        e.enclosure_url, e.enclosure_length) for e in eps[:i])):
+                doomed.append(ep.id)
+    if doomed:
+        db.query(Episode).filter(Episode.id.in_(doomed)).delete(synchronize_session=False)
+        db.flush()
+        log.info("Removed %d duplicate '[edited]' cop%s from '%s': the feed only changed their download links",
+                 len(doomed), "y" if len(doomed) == 1 else "ies", feed.title or feed.url)
+    return len(doomed)
 
 
 def _entry_enclosure(entry) -> tuple[Optional[str], Optional[str], Optional[int]]:
@@ -420,6 +462,9 @@ def sync_feed_episodes(
         if not feed.language:
             feed.language = getattr(raw, "language", None)
 
+    if not xml_import:
+        _drop_false_edits(feed, db)
+
     # Maps guid → current enclosure_url for every episode already in this feed.
     # Storing the URL alongside the guid lets us detect when a podcast re-publishes
     # an episode with the same GUID but a different audio file (an "edit"), without
@@ -462,7 +507,10 @@ def sync_feed_episodes(
     same_feed_title_date_map: dict[tuple, "Episode"] = {}
     same_feed_guid_map: dict[str, "Episode"] = {}   # for xml_import in-place updates
     same_feed_title_map: dict[str, "Episode"] = {}  # title-only, for [dupe] tagging
-    for ep in db.query(Episode).filter(Episode.feed_id == feed.id).all():
+    versions_by_guid: dict[str, list["Episode"]] = {}  # original guid -> it and its edits, oldest first
+    for ep in db.query(Episode).filter(Episode.feed_id == feed.id).order_by(Episode.id).all():
+        if ep.guid:
+            versions_by_guid.setdefault(ep.guid.split(_EDIT_MARK, 1)[0], []).append(ep)
         if ep.enclosure_url:
             same_feed_url_map[ep.enclosure_url] = ep
         norm = _normalize_title(ep.title)
@@ -552,11 +600,21 @@ def sync_feed_episodes(
                         skipped_count += 1
                         continue
                 else:
-                    # Same GUID, different audio file — the podcast re-uploaded an edited
-                    # version.  Create a new entry with a stable synthetic GUID derived
-                    # from the new URL so re-syncing doesn't duplicate it again.
-                    url_hash = hashlib.sha256(enc_url.encode()).hexdigest()[:8]
-                    synthetic_guid = f"{guid}--edit-{url_hash}"
+                    same = next((v for v in versions_by_guid.get(guid, [])
+                                 if _same_audio(v.enclosure_url, v.enclosure_length, enc_url, enc_len)), None)
+                    if same is not None:
+                        # Only the link changed (a re-signed private link): keep
+                        # the stored one fresh so a later download isn't refused.
+                        same.enclosure_url = enc_url
+                        same.enclosure_type = enc_type or same.enclosure_type
+                        same.enclosure_length = enc_len or same.enclosure_length
+                        skipped_count += 1
+                        continue
+                    # A different audio file under the same GUID: the podcast
+                    # re-uploaded an edited version. Its synthetic GUID comes from
+                    # the link minus any token, so it stays the same across fetches.
+                    url_hash = hashlib.sha256(_link_without_query(enc_url).encode()).hexdigest()[:8]
+                    synthetic_guid = f"{guid}{_EDIT_MARK}{url_hash}"
                     if synthetic_guid in existing_guid_url:
                         skipped_count += 1
                         continue  # already imported this edited version

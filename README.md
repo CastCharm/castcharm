@@ -64,6 +64,7 @@ Skip this unless you're running behind a reverse proxy in another container or b
 | `CASTCHARM_TRUSTED_PROXIES` | *(empty)* | Comma-separated IPs or ranges (e.g. `172.18.0.5`, `172.16.0.0/12`) allowed to set `X-Forwarded-For`. Only `127.0.0.1` and `::1` are trusted by default. See [Running behind a reverse proxy](#running-behind-a-reverse-proxy). |
 | `CASTCHARM_MAX_DOWNLOAD_MB` | `4096` | Largest single episode file the server will download, in MB. |
 | `CASTCHARM_MIN_FREE_MB` | `1024` | Downloads stop when the download disk would drop below this much free space, in MB. |
+| `CASTCHARM_MAX_REDIRECTS` | `20` | How many redirects the server follows for one feed, artwork or episode download. Ad-supported podcasts often pass through several tracking services first. |
 | `APP_VERSION` | `dev` | Version string reported by `/api/status` and shown in the API docs. Set automatically by official container images. |
 
 The login cookie's `Secure` flag is set automatically based on whether the current request came in over HTTPS — no configuration needed for either plain-HTTP or HTTPS deployments.

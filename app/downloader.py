@@ -907,5 +907,7 @@ def download_episode(episode_id: int, db: Session) -> None:
                 pass
         episode.status = "failed"
         episode.error_message = str(e)
+        if isinstance(e, httpx.TooManyRedirects):
+            episode.error_message += " (the server's limit is set by CASTCHARM_MAX_REDIRECTS)"
         episode.download_progress = 0
         db.commit()

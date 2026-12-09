@@ -16,6 +16,7 @@ makes the connection, so only the up-front name check applies.
 """
 import ipaddress
 import logging
+import os
 import socket
 from typing import Optional
 from urllib.parse import urlparse
@@ -25,7 +26,10 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-MAX_REDIRECTS = 5
+# Ad-supported podcasts often bounce an episode through several tracking
+# services before the audio. Every hop is checked like the first request, so
+# the limit only stops a link that redirects forever.
+MAX_REDIRECTS = int(os.environ.get("CASTCHARM_MAX_REDIRECTS", "20"))
 
 
 class UnsafeURL(ValueError):
