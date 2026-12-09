@@ -130,7 +130,7 @@ function _showAddUser() {
         <option value="admin">Admin</option>
       </select>
     </div>
-    ${toggle("Can create API keys", "nu_can_keys", false, "Lets them enrol the Android app and scripts themselves. Keys can do exactly what the account can do.")}
+    ${toggle("Can create API keys", "nu_can_keys", false, "Lets them enroll the Android app and scripts themselves. Keys can do exactly what the account can do.")}
     ${toggle("Can import from server folders", "nu_can_import", false, "Lets them use the file importer, confined to their own folder.")}
     <div class="modal-actions" style="margin-top:16px">
       <button class="btn btn-ghost" data-action="modal-close">Cancel</button>
@@ -204,7 +204,7 @@ async function viewUserDetail(id) {
             ${toggle("Account enabled", "ud_active", user.is_active, "Off signs them out everywhere and rejects their API keys until it is on again. Nothing is deleted.")}
           </div>
           ${toggle("Can create API keys", "ud_can_keys", user.role === "admin" ? true : user.can_create_api_keys,
-                   user.role === "admin" ? "Admins always can." : "Lets them enrol the Android app and scripts themselves. A key can do exactly what the account can do.")}
+                   user.role === "admin" ? "Admins always can." : "Lets them enroll the Android app and scripts themselves. A key can do exactly what the account can do.")}
           ${toggle("Can import from server folders", "ud_can_import", user.role === "admin" ? true : user.can_import,
                    user.role === "admin" ? "Admins always can." : "Lets them use the file importer, confined to their own folder.")}
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">

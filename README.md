@@ -140,7 +140,7 @@ curl -H "X-API-Key: cc_your_key_here"            http://localhost:8000/api/statu
 
 ### Native clients
 
-Apps can enrol themselves instead of asking you to paste a key by hand. After a
+Apps can enroll themselves instead of asking you to paste a key by hand. After a
 normal username/password login, a client may call:
 
 ```
@@ -160,7 +160,7 @@ exchange for another one.
 - **Keys can't manage keys.** Creating and revoking keys requires a browser
   session, so a leaked key can't mint replacements or hide its own revocation.
   (A device may list and rename the one key it holds, so an app can confirm
-  its own enrolment.)
+  its own enrollment.)
 - **Creating keys is a per-account permission** on a server with several
   accounts; admins always have it and can create keys for other (non-admin)
   accounts.
