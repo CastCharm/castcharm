@@ -1,6 +1,5 @@
 """Feed settings over HTTP: the ID3 toggle must save, and the contract the
 client has to respect (tag map values are strings) is spelled out by a 422."""
-import pytest
 
 
 def _make_feed(client):

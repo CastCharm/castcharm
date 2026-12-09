@@ -15,6 +15,7 @@ from app.limits import MAX_CONCURRENT_DOWNLOADS
 from app.models import Episode, Feed, GlobalSettings
 from app.utils import sanitize_filename, get_group_feed_ids
 from sqlalchemy.orm import Session, joinedload
+from app.paths import assert_within_owner_root, open_for_writing
 
 log = logging.getLogger(__name__)
 
@@ -109,9 +110,30 @@ def _claim_next() -> int | None:
     with _claim_lock:
         db = SessionLocal()
         try:
+            # Fair across accounts: of the owners with something queued, take
+            # the one with the fewest downloads in flight (ties: the one who
+            # has waited longest), then that owner's oldest queued episode. One
+            # account's "download all" no longer holds everyone else's single
+            # download behind it.
+            from sqlalchemy import func as _f
+            from app.models import Feed
+            inflight = dict(
+                db.query(Feed.owner_id, _f.count(Episode.id))
+                .join(Episode, Episode.feed_id == Feed.id)
+                .filter(Episode.status == "downloading").group_by(Feed.owner_id).all()
+            )
+            waiting = (
+                db.query(Feed.owner_id, _f.min(Episode.queued_at))
+                .join(Episode, Episode.feed_id == Feed.id)
+                .filter(Episode.status == "queued").group_by(Feed.owner_id).all()
+            )
+            if not waiting:
+                return None
+            owner = min(waiting, key=lambda r: (inflight.get(r[0], 0), r[1] or datetime.min))[0]
             ep = (
                 db.query(Episode)
-                .filter(Episode.status == "queued")
+                .join(Feed, Feed.id == Episode.feed_id)
+                .filter(Episode.status == "queued", Feed.owner_id == owner)
                 .order_by(Episode.queued_at.asc().nullslast(), Episode.id.asc())
                 .first()
             )
@@ -201,12 +223,12 @@ def enqueue_download(episode_id: int) -> None:
 
 
 def auto_download_new_episodes(feed, new_ids: list[int], db) -> None:
-    """Queue and enqueue newly discovered episodes if auto-download is enabled for the feed."""
-    from app.models import Episode, GlobalSettings
+    """Queue and enqueue newly discovered episodes if auto-download is enabled
+    for the feed (its own setting, else its owner's default)."""
+    from app.models import Episode
     auto_dl = feed.auto_download_new
     if auto_dl is None:
-        gs = db.query(GlobalSettings).first()
-        auto_dl = gs.auto_download_new if gs else True
+        auto_dl = _get_effective_settings(feed, db).auto_download_new
     if not auto_dl:
         return
     now = datetime.utcnow()
@@ -251,27 +273,41 @@ CHUNK_SIZE = 64 * 1024  # 64 KB
 CONNECT_TIMEOUT = 15
 READ_TIMEOUT = 120
 
+# A podcast host decides how much it sends, and every account shares one disk.
+# So one download may not exceed CASTCHARM_MAX_DOWNLOAD_MB, may not take the
+# disk below CASTCHARM_MIN_FREE_MB, and may not hold a download slot past
+# DOWNLOAD_DEADLINE however slowly the bytes arrive.
+_MB = 1024 * 1024
+MAX_DOWNLOAD_BYTES = int(os.environ.get("CASTCHARM_MAX_DOWNLOAD_MB", "4096")) * _MB
+MIN_FREE_BYTES = int(os.environ.get("CASTCHARM_MIN_FREE_MB", "1024")) * _MB
+DOWNLOAD_DEADLINE = 6 * 3600   # seconds
+_SPACE_CHECK_EVERY = 16 * _MB
 
-def _get_effective_settings(feed: Feed, db: Session) -> GlobalSettings:
-    """The single GlobalSettings row, fetched at most once per session.
 
-    This is called from get_podcast_folder, which in turn runs once per feed while
-    building a feed list and once per episode while building file paths — so an
-    unmemoised query here meant a SELECT on global_settings for every row of work
-    the app did. Listing twelve feeds issued twelve identical queries; a sync
-    across a thousand episodes issued a thousand.
+def _check_download_limits(received: int, expected: Optional[int], folder: str, started: float) -> None:
+    """Raise ValueError when a download in progress breaks one of the limits
+    above. *expected* (the Content-Length) is checked before the first byte."""
+    import shutil
+    import time
+    size = max(received, expected or 0)
+    if size > MAX_DOWNLOAD_BYTES:
+        raise ValueError(f"Episode is larger than the {MAX_DOWNLOAD_BYTES // _MB} MB limit (CASTCHARM_MAX_DOWNLOAD_MB)")
+    if received == 0 or received % _SPACE_CHECK_EVERY < CHUNK_SIZE:
+        os.makedirs(folder, exist_ok=True)
+        if shutil.disk_usage(folder).free - max(0, (expected or 0) - received) < MIN_FREE_BYTES:
+            raise ValueError(f"Not enough disk space: keeping {MIN_FREE_BYTES // _MB} MB free (CASTCHARM_MIN_FREE_MB)")
+    if time.monotonic() - started > DOWNLOAD_DEADLINE:
+        raise ValueError("Download took longer than 6 hours and was stopped")
 
-    Caching on the Session is caching per request: get_db yields a fresh one per
-    request and closes it afterwards, so the value cannot go stale across
-    requests. Within a request it is the same object the identity map would hand
-    back anyway, so a write to settings elsewhere in the request is still visible
-    through this reference.
-    """
-    gs = getattr(db, "_cc_settings", None)
-    if gs is None:
-        gs = db.query(GlobalSettings).first() or GlobalSettings()
-        db._cc_settings = gs
-    return gs
+
+def _get_effective_settings(feed: Feed, db: Session):
+    """The settings that govern *feed*: the instance-wide row merged with its
+    OWNER's per-user settings (naming, year folders, XML, ID3 mapping,
+    auto-download, cleanup), with download_path already inside the owner's
+    sandbox. Memoised per session and owner (see app.users.effective_settings),
+    because this runs for every feed and episode a request touches."""
+    from app.users import effective_settings
+    return effective_settings(feed, db)
 
 
 def _effective(feed_val, global_val, default=None):
@@ -319,18 +355,11 @@ def _guess_extension(content_type: Optional[str], url: str) -> str:
 
 
 def get_podcast_folder(feed: Feed, db: Session) -> str:
-    """Return the root download folder for a podcast (primary or supplementary feed)."""
-    gs = _get_effective_settings(feed, db)
-    base_dir = _effective(feed.download_path, gs.download_path, "/downloads")
-    if feed.primary_feed_id:
-        primary = db.query(Feed).filter(Feed.id == feed.primary_feed_id).first()
-        folder_name = sanitize_filename(
-            (primary.podcast_group or primary.title) if primary
-            else (feed.podcast_group or feed.title or "Unknown Podcast")
-        )
-    else:
-        folder_name = sanitize_filename(feed.podcast_group or feed.title or "Unknown Podcast")
-    return os.path.join(base_dir, folder_name)
+    """Return the download folder for a podcast (primary or supplementary feed):
+    inside its owner's sandbox, named after the podcast. One computation for
+    every caller — see app.paths."""
+    from app.paths import podcast_folder
+    return podcast_folder(feed, db)
 
 
 def _local_pub_date(dt, tz_name: str):
@@ -453,7 +482,7 @@ def clear_cover_source(folder: str) -> None:
         log.warning("Could not clear cover source marker in %s: %s", folder, exc)
 
 
-def ensure_feed_cover(feed, folder: str) -> bool:
+def ensure_feed_cover(feed, folder: str, db=None) -> bool:
     """
     Make sure this feed's artwork is on disk. Returns True if a file was written.
 
@@ -468,6 +497,8 @@ def ensure_feed_cover(feed, folder: str) -> bool:
     art_url = feed.custom_image_url or feed.image_url
     if not art_url:
         return False
+    from app.netfetch import art_policy
+    allow_private = art_policy(feed, db, custom=bool(feed.custom_image_url)) if db is not None else False
 
     cover_path = os.path.join(folder, COVER_FILENAME)
     if os.path.exists(cover_path):
@@ -486,13 +517,13 @@ def ensure_feed_cover(feed, folder: str) -> bool:
     except Exception:
         pass
 
-    _download_image(art_url, tmp_path)
+    _download_image(art_url, tmp_path, allow_private)
     if not os.path.exists(tmp_path):
         return False
 
     try:
         os.replace(tmp_path, cover_path)
-        with open(os.path.join(folder, COVER_SOURCE_FILENAME), "w", encoding="utf-8") as f:
+        with open_for_writing(os.path.join(folder, COVER_SOURCE_FILENAME), "w", encoding="utf-8") as f:
             f.write(art_url)
     except Exception as exc:
         log.warning("Could not store cover for feed %s: %s", getattr(feed, "id", "?"), exc)
@@ -502,7 +533,7 @@ def ensure_feed_cover(feed, folder: str) -> bool:
     return True
 
 
-def _download_image(url: str, dest_path: str) -> None:
+def _download_image(url: str, dest_path: str, allow_private: bool = False) -> None:
     """Download an image from *url* to *dest_path*. Skips if file already exists."""
     from urllib.parse import urlparse
     if not url or os.path.exists(dest_path):
@@ -510,28 +541,21 @@ def _download_image(url: str, dest_path: str) -> None:
     if urlparse(url).scheme not in ("http", "https"):
         log.warning("Skipping image download with non-http(s) URL: %s", url)
         return
+    # Guarded fetch (host rule, 10 MB cap) and the body must decode as an
+    # image, so whatever a URL really points at, only a picture ever lands in
+    # a cover file that is later served back to everyone who can see the feed.
+    # The browser-shaped User-Agent is deliberate: the server is the only thing
+    # that fetches artwork, and some hosts refuse "CastCharm/1.0".
+    from app.netfetch import fetch_image_bytes
+    data = fetch_image_bytes(url, allow_private=allow_private)
+    if not data:
+        return
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(10, read=30),
-            follow_redirects=True,
-            # A browser-shaped User-Agent, because the server is now the only
-            # thing that fetches artwork. A host that serves images to browsers
-            # but refuses "CastCharm/1.0" would otherwise leave the user with no
-            # art at all, where before their own browser would have got it.
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
-            },
-        ) as client:
-            r = client.get(url)
-            r.raise_for_status()
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            with open(dest_path, "wb") as f:
-                f.write(r.content)
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        with open_for_writing(dest_path, "wb") as f:
+            f.write(data)
     except Exception as e:
-        log.warning("Could not download image %s: %s", url, e)
+        log.warning("Could not store image %s: %s", url, e)
 
 
 def _normalize_title(title: str) -> str:
@@ -649,7 +673,7 @@ def _write_xml_sidecar(file_path: str, episode: Episode, feed: Feed) -> None:
     xml_content = '<?xml version="1.0" encoding="UTF-8"?>\n' + "\n".join(lines)
 
     xml_path = file_path + ".xml"
-    with open(xml_path, "w", encoding="utf-8") as f:
+    with open_for_writing(xml_path, "w", encoding="utf-8") as f:
         f.write(xml_content)
 
 
@@ -694,8 +718,12 @@ def download_episode(episode_id: int, db: Session) -> None:
         db.commit()
         return
 
-    # File already on disk (e.g. matched from another feed) — no need to re-download
-    if episode.file_path and os.path.exists(episode.file_path):
+    # File already on disk (e.g. matched from another feed) — no need to re-download.
+    # Only a path inside the owner's own sandbox counts; a stale or foreign path
+    # is treated as absent rather than adopted.
+    from app.paths import file_belongs_to
+    if episode.file_path and os.path.exists(episode.file_path) \
+            and file_belongs_to(episode.file_path, feed, db):
         episode.status = "downloaded"
         episode.file_size = os.path.getsize(episode.file_path)
         episode.download_progress = 100
@@ -707,22 +735,17 @@ def download_episode(episode_id: int, db: Session) -> None:
 
     gs = _get_effective_settings(feed, db)
 
-    base_dir = _effective(feed.download_path, gs.download_path, "/downloads")
     date_prefix = _effective(feed.filename_date_prefix, gs.filename_date_prefix, True)
     episode_number_prefix = _effective(feed.filename_episode_number, gs.filename_episode_number, True)
     organize_by_year = _effective(feed.organize_by_year, gs.organize_by_year, True)
     save_xml = _effective(feed.save_xml, gs.save_xml, True)
     timezone = gs.timezone or "UTC"
 
-    # Supplementary feeds share the primary feed's folder
-    if feed.primary_feed_id:
-        primary = db.query(Feed).filter(Feed.id == feed.primary_feed_id).first()
-        folder_name = sanitize_filename(
-            (primary.podcast_group or primary.title) if primary else (feed.podcast_group or feed.title or "Unknown Podcast")
-        )
-    else:
-        primary = feed
-        folder_name = sanitize_filename(feed.podcast_group or feed.title or "Unknown Podcast")
+    # Supplementary feeds share the primary feed's folder; the folder sits in
+    # the owner's sandbox (app.paths).
+    from app.sharing import primary_of
+    primary = primary_of(db, feed)
+    base_dir, folder_name = os.path.split(get_podcast_folder(feed, db))
 
     # Count total non-hidden episodes in the podcast group for zero-padding
     primary_id = primary.id if primary else feed.id
@@ -741,9 +764,12 @@ def download_episode(episode_id: int, db: Session) -> None:
 
     tmp_path = None
     try:
-        with httpx.Client(
+        # The enclosure URL came from the podcast host, so the "discovered"
+        # rule applies: private addresses only when the feed itself is private.
+        from app.netfetch import discovered_may_use_private, safe_client
+        with safe_client(
+            discovered_may_use_private(feed, db),
             timeout=httpx.Timeout(CONNECT_TIMEOUT, read=READ_TIMEOUT),
-            follow_redirects=True,
             headers={"User-Agent": "CastCharm/1.0"},
         ) as client:
             with client.stream("GET", episode.enclosure_url) as response:
@@ -758,16 +784,22 @@ def download_episode(episode_id: int, db: Session) -> None:
                     total_episodes=total_episodes,
                     timezone=timezone,
                 )
+                assert_within_owner_root(os.path.dirname(target_path), feed, db)   # a linked year folder
                 tmp_path = target_path + ".part"
 
+                import time
+                started = time.monotonic()
+                folder = os.path.dirname(target_path)
+                _check_download_limits(0, total, folder, started)
                 downloaded = 0
                 _last_committed_progress = 0
-                with open(tmp_path, "wb") as f:
+                with open_for_writing(tmp_path, "wb") as f:
                     for chunk in response.iter_bytes(chunk_size=CHUNK_SIZE):
                         if episode_id in _cancelled_ids:
                             raise _CancelledError()
                         f.write(chunk)
                         downloaded += len(chunk)
+                        _check_download_limits(downloaded, total, folder, started)
                         if total:
                             progress = min(int(downloaded / total * 100), 99)
                             # Always update the in-memory cache (cheap, no DB)
@@ -789,7 +821,7 @@ def download_episode(episode_id: int, db: Session) -> None:
         # refresh path uses, so "when may we write cover.jpg" is answered in one
         # place and a download can no longer clobber a user's uploaded artwork.
         podcast_folder = os.path.join(base_dir, folder_name)
-        if ensure_feed_cover(feed, podcast_folder):
+        if ensure_feed_cover(feed, podcast_folder, db):
             try:
                 from app.routers.feeds import invalidate_cover_cache
                 invalidate_cover_cache(podcast_folder)
@@ -798,7 +830,8 @@ def download_episode(episode_id: int, db: Session) -> None:
         ep_art_path = os.path.splitext(target_path)[0] + ".jpg"
         ep_art_url = episode.custom_image_url or episode.episode_image_url
         if ep_art_url:
-            _download_image(ep_art_url, ep_art_path)
+            from app.netfetch import art_policy
+            _download_image(ep_art_url, ep_art_path, art_policy(feed, db, custom=bool(episode.custom_image_url)))
         # Fall back to art embedded in the audio file's tags
         if not os.path.exists(ep_art_path):
             try:
@@ -820,11 +853,16 @@ def download_episode(episode_id: int, db: Session) -> None:
             if mapping:
                 try:
                     from app.id3_tagger import write_id3_tags, build_episode_data, build_feed_data
+                    from app.netfetch import discovered_may_use_private
+                    feed_data = build_feed_data(feed)
+                    # Cover art named in the mapping (feed.image / episode.image)
+                    # is RSS-supplied, so the discovered rule applies.
+                    feed_data["_allow_private"] = discovered_may_use_private(feed, db)
                     write_id3_tags(
                         target_path,
                         mapping,
                         build_episode_data(episode),
-                        build_feed_data(feed),
+                        feed_data,
                     )
                 except Exception as tag_err:
                     log.warning("ID3 tagging failed for episode %d: %s", episode_id, tag_err)

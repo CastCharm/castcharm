@@ -93,9 +93,8 @@ def _migrate_db():
         ("feeds",           "keep_latest",              "INTEGER"),
         ("feeds",           "keep_unplayed",            "BOOLEAN DEFAULT 1"),
         ("global_settings", "auto_played_threshold",     "INTEGER DEFAULT 95"),
-        ("episodes",        "played",                   "BOOLEAN DEFAULT 0"),
-        ("episodes",        "play_position_seconds",    "INTEGER DEFAULT 0"),
-        ("episodes",        "last_played_at",           "DATETIME"),
+        # (episodes.played and friends are not added: listening state is per
+        # user, in episode_user_state. Old databases keep the columns, zeroed.)
         ("feeds",           "download_all_on_first_sync", "BOOLEAN DEFAULT 0"),
         ("episodes",        "date_is_approximate",        "BOOLEAN DEFAULT 0"),
         ("global_settings", "theme",                      "VARCHAR DEFAULT 'midnight'"),
@@ -140,46 +139,21 @@ def _migrate_db():
         ("global_settings", "public_url",                    "VARCHAR"),
         ("playlists",       "rules",                         "TEXT"),
         ("playlists",       "is_system",                     "BOOLEAN DEFAULT 0"),
+        # Accounts. Nullable at the DDL level (ADD COLUMN cannot be NOT NULL
+        # without a constant default); _bootstrap_users fills them in.
+        ("auth_sessions",   "user_id",                       "INTEGER REFERENCES users(id) ON DELETE CASCADE"),
+        ("auth_sessions",   "ip",                            "VARCHAR(64)"),
+        ("auth_sessions",   "user_agent",                    "VARCHAR(256)"),
+        ("api_keys",        "user_id",                       "INTEGER REFERENCES users(id) ON DELETE CASCADE"),
+        ("api_keys",        "created_by",                    "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+        ("api_keys",        "last_used_ip",                  "VARCHAR(64)"),
+        ("api_keys",        "last_used_user_agent",          "VARCHAR(256)"),
+        ("playlists",       "owner_id",                      "INTEGER REFERENCES users(id) ON DELETE CASCADE"),
+        ("feeds",           "on_private_network",            "BOOLEAN"),
     ]
-    new_tables = [
-        """CREATE TABLE IF NOT EXISTS playlists (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name VARCHAR NOT NULL,
-            description TEXT,
-            type VARCHAR NOT NULL,
-            feed_id INTEGER REFERENCES feeds(id) ON DELETE CASCADE,
-            filter VARCHAR DEFAULT 'unplayed',
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )""",
-        """CREATE TABLE IF NOT EXISTS playlist_episodes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-            episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
-            position INTEGER NOT NULL,
-            added_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )""",
-        """CREATE TABLE IF NOT EXISTS api_keys (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name VARCHAR NOT NULL,
-            key_hash VARCHAR NOT NULL UNIQUE,
-            key_prefix VARCHAR NOT NULL,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            last_used_at DATETIME
-        )""",
-        """CREATE TABLE IF NOT EXISTS player_state (
-            id INTEGER PRIMARY KEY,
-            current_episode_id INTEGER REFERENCES episodes(id) ON DELETE SET NULL,
-            context_type VARCHAR,
-            context_id INTEGER,
-            context_filter VARCHAR,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )""",
-    ]
+    # New tables need no statements here: init_db's create_all() has
+    # already made every table the models declare, before this runs.
     with engine.connect() as conn:
-        for stmt in new_tables:
-            conn.execute(text(stmt))
-        conn.commit()
-
         for table, column, col_def in migrations:
             existing = {
                 row[1]
@@ -188,6 +162,19 @@ def _migrate_db():
             if column not in existing:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}"))
                 conn.commit()
+
+        admin_id = _bootstrap_users(conn)
+        _migrate_ownership(conn, admin_id)
+
+        # Sessions from before this version hold the raw cookie value; store
+        # its digest instead (app.auth.session_key), so they keep working here
+        # and match nothing if the image is rolled back.
+        from app.auth import session_key
+        for sid, token in conn.execute(
+                text("SELECT id, token FROM auth_sessions WHERE token NOT LIKE 's1:%'")).all():
+            conn.execute(text("UPDATE auth_sessions SET token = :t WHERE id = :id"),
+                         {"t": session_key(token), "id": sid})
+        conn.commit()
 
         # Playlists of the old 'feed' kind become smart playlists with one
         # "podcast is" condition, so nothing a user set up is lost and there are
@@ -226,8 +213,6 @@ def _migrate_db():
         # putting hidden second instead cost that path a sort (17 ms vs 6.8 ms on a
         # 10,000-row page).
         #
-        # played is last so that /episode-index?filter=unplayed stays covering too.
-        #
         # Nothing else is added. The per-feed aggregate behind the feed cards is
         # deliberately NOT covered: doing so would need enclosure_url,
         # play_position_seconds, filename_outdated, id3_tags_outdated and
@@ -239,16 +224,35 @@ def _migrate_db():
         # file_size was in an earlier version of this index and has been removed:
         # no feed-scoped query reads it, so it was pure write amplification on
         # every episode inserted during a sync.
+        # played is not in the index: listening state lives in
+        # episode_user_state, one primary-key probe per row (0.26 -> 0.36 ms for
+        # filter=unplayed on that feed). An index from before, which did include
+        # it, is dropped here so it is rebuilt once.
+        old_window = conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='ix_episodes_feed_window'"
+        )).scalar()
+        if old_window and "played" in old_window:
+            conn.execute(text("DROP INDEX IF EXISTS ix_episodes_feed_window"))
+            conn.commit()
         indexes = [
             "CREATE INDEX IF NOT EXISTS ix_episodes_status         ON episodes (status)",
             "CREATE INDEX IF NOT EXISTS ix_episodes_hidden         ON episodes (hidden)",
-            "CREATE INDEX IF NOT EXISTS ix_episodes_played         ON episodes (played)",
+            "DROP INDEX IF EXISTS ix_episodes_played",
             # Renamed rather than redefined: CREATE INDEX IF NOT EXISTS will not
             # replace an index that already exists under the same name, so an
             # instance that booted with the earlier three-column version would
             # silently keep it. Dropping the old name is a no-op everywhere else.
             "DROP INDEX IF EXISTS ix_episodes_feed_published",
-            "CREATE INDEX IF NOT EXISTS ix_episodes_feed_window ON episodes (feed_id, published_at, id, hidden, status, played)",
+            "CREATE INDEX IF NOT EXISTS ix_episodes_feed_window ON episodes (feed_id, published_at, id, hidden, status)",
+            # Accounts and sharing.
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_users_username_nocase ON users (username COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS ix_auth_sessions_user_id ON auth_sessions (user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_api_keys_user_id      ON api_keys (user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_playlists_owner_id    ON playlists (owner_id)",
+            "CREATE INDEX IF NOT EXISTS ix_feeds_owner_id        ON feeds (owner_id)",
+            "CREATE INDEX IF NOT EXISTS ix_feed_shares_user_id   ON feed_shares (user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_eus_episode           ON episode_user_state (episode_id)",
+            "CREATE INDEX IF NOT EXISTS ix_eus_user_activity     ON episode_user_state (user_id, played, last_played_at)",
             # The Downloads view: "downloaded episodes, most recently fetched
             # first". Covering, so SQLite answers it from the index alone.
             "CREATE INDEX IF NOT EXISTS ix_episodes_status_download ON episodes (status, download_date)",
@@ -263,3 +267,163 @@ def _migrate_db():
         for stmt in indexes:
             conn.execute(text(stmt))
         conn.commit()
+
+
+# ── Multi-user migration ──────────────────────────────────────────────────────
+# Every step is guarded so that it runs once on an upgraded database and not at
+# all on a fresh one (where create_all already made the final shape).
+
+
+def _bootstrap_users(conn) -> int:
+    """Make sure the root admin exists and return its id.
+
+    On an upgraded database the one credential pair that lived on
+    global_settings becomes the root admin (username/hash carried over, or
+    "admin" with no password when login was never set up); its per-user
+    settings are copied from global_settings; every existing session and API
+    key is attached to it. The legacy credential columns on global_settings are
+    left in place (and kept in step by users.sync_legacy_credentials) so a
+    rollback to an older release still requires login. Idempotent: a second
+    run finds the users table populated and skips every backfill.
+    """
+    import json as _json
+    import logging as _logging
+    from datetime import datetime as _dt
+    log = _logging.getLogger(__name__)
+
+    admin_id = conn.execute(text(
+        "SELECT id FROM users WHERE storage_root = '' AND role = 'admin' ORDER BY id LIMIT 1"
+    )).scalar()
+    if admin_id is None:
+        gs = conn.execute(text("SELECT * FROM global_settings LIMIT 1")).mappings().first()
+        username = ((gs or {}).get("auth_username") or "").strip() or "admin"
+        password_hash = (gs or {}).get("auth_password_hash") or None
+        res = conn.execute(text(
+            "INSERT INTO users (username, password_hash, role, is_active, storage_root, "
+            "can_create_api_keys, can_import, must_change_password, failed_login_count, created_at) "
+            "VALUES (:u, :h, 'admin', 1, '', 1, 1, 0, 0, :now)"
+        ), {"u": username, "h": password_hash, "now": _dt.utcnow()})
+        admin_id = res.lastrowid
+        log.info("Multi-user bootstrap: created admin '%s' (login %s)",
+                 username, "enabled" if password_hash else "not configured")
+
+    have_settings = conn.execute(text(
+        "SELECT 1 FROM user_settings WHERE user_id = :id"), {"id": admin_id}).scalar()
+    if not have_settings:
+        gs = conn.execute(text("SELECT * FROM global_settings LIMIT 1")).mappings().first()
+        from app.models import DEFAULT_ID3_MAPPING
+        from app.models import UserSettings, USER_SETTING_FIELDS
+        values = {}
+        for col in USER_SETTING_FIELDS:
+            v = gs.get(col) if gs is not None and col in gs else None
+            d = UserSettings.__table__.c[col].default
+            values[col] = v if v is not None else (d.arg if d is not None and d.is_scalar else None)
+        if values["default_id3_mapping"] is None:
+            values["default_id3_mapping"] = _json.dumps(DEFAULT_ID3_MAPPING)
+        elif not isinstance(values["default_id3_mapping"], str):
+            values["default_id3_mapping"] = _json.dumps(values["default_id3_mapping"])
+        cols = ", ".join(values)
+        params = ", ".join(f":{c}" for c in values)
+        conn.execute(text(f"INSERT INTO user_settings (user_id, {cols}) VALUES (:user_id, {params})"),
+                     {"user_id": admin_id, **values})
+
+    # Each backfill is preceded by a SELECT: SQLite refuses even a 0-row UPDATE
+    # on a read-only file, and a read-only database must still start.
+    n_sess = n_keys = 0
+    if conn.execute(text("SELECT 1 FROM auth_sessions WHERE user_id IS NULL LIMIT 1")).scalar():
+        n_sess = conn.execute(text("UPDATE auth_sessions SET user_id = :id WHERE user_id IS NULL"),
+                              {"id": admin_id}).rowcount
+    if conn.execute(text("SELECT 1 FROM api_keys WHERE user_id IS NULL LIMIT 1")).scalar():
+        n_keys = conn.execute(text(
+            "UPDATE api_keys SET user_id = :id, created_by = COALESCE(created_by, :id) WHERE user_id IS NULL"),
+            {"id": admin_id}).rowcount
+    if n_sess or n_keys:
+        log.info("Multi-user bootstrap: attached %d session(s) and %d API key(s) to the admin", n_sess, n_keys)
+    conn.commit()
+    return int(admin_id)
+
+
+def _rebuild_table(conn, table_obj, copy_cols: list[str], extra_cols: dict):
+    """SQLite's documented ALTER procedure: create <name>_new from the model,
+    copy the rows, drop the old table, rename. Foreign keys must already be OFF
+    on this connection — with them on, DROP TABLE runs an implicit DELETE that
+    would cascade into every child table (for feeds: the whole episodes table).
+    """
+    from sqlalchemy.schema import CreateTable, CreateIndex
+    name = table_obj.name
+    ddl = str(CreateTable(table_obj).compile(dialect=engine.dialect)).strip()
+    if not ddl.startswith(f"CREATE TABLE {name} "):
+        raise RuntimeError(f"Unexpected DDL for {name}: {ddl[:60]!r}")
+    ddl = f"CREATE TABLE {name}_new " + ddl[len(f"CREATE TABLE {name} "):]
+    # DDL autocommits under pysqlite, so a rebuild that failed part-way on an
+    # earlier start leaves <name>_new behind; clear it rather than fail forever.
+    conn.execute(text(f"DROP TABLE IF EXISTS {name}_new"))
+    conn.execute(text(ddl))
+    dest = copy_cols + list(extra_cols)
+    src = copy_cols + [f":{c}" for c in extra_cols]
+    conn.execute(text(
+        f"INSERT INTO {name}_new ({', '.join(dest)}) SELECT {', '.join(src)} FROM {name}"
+    ), extra_cols)
+    conn.execute(text(f"DROP TABLE {name}"))
+    conn.execute(text(f"ALTER TABLE {name}_new RENAME TO {name}"))
+    for idx in table_obj.indexes:
+        conn.execute(text(str(CreateIndex(idx).compile(dialect=engine.dialect))))
+    conn.commit()
+
+
+def _migrate_ownership(conn, admin_id: int) -> None:
+    """Give every pre-existing row to the root admin and move listening state
+    into episode_user_state. Each step checks the schema first, so this is a
+    no-op on a database that has already been through it."""
+    import logging as _logging
+    from app import models
+    log = _logging.getLogger(__name__)
+
+    def cols(table):
+        return [row[1] for row in conn.execute(text(f"PRAGMA table_info({table})"))]
+
+    feeds_cols = cols("feeds")
+    state_cols = cols("player_state")
+    need_feeds = "owner_id" not in feeds_cols
+    need_state = "user_id" not in state_cols
+
+    if need_feeds or need_state:
+        # The pragma only takes effect outside a transaction, and pysqlite does
+        # not begin one before a PRAGMA, so it must be the first statement here.
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        if need_feeds:
+            model_cols = [c.name for c in models.Feed.__table__.columns if c.name != "owner_id"]
+            keep = [c for c in model_cols if c in feeds_cols]
+            _rebuild_table(conn, models.Feed.__table__, keep, {"owner_id": admin_id})
+            log.info("Multi-user migration: feeds now owned by the admin, URL unique per owner")
+        if need_state:
+            model_cols = [c.name for c in models.PlayerState.__table__.columns if c.name != "user_id"]
+            keep = [c for c in model_cols if c in state_cols]
+            # The singleton (id=1) becomes the admin's row; nothing else existed.
+            conn.execute(text("DELETE FROM player_state WHERE id <> 1"))
+            _rebuild_table(conn, models.PlayerState.__table__, keep, {"user_id": admin_id})
+        bad = conn.execute(text("PRAGMA foreign_key_check")).fetchall()
+        conn.execute(text("PRAGMA foreign_keys=ON"))
+        if bad:
+            raise RuntimeError(f"Multi-user migration left dangling foreign keys: {bad[:5]}")
+
+    if conn.execute(text("SELECT 1 FROM playlists WHERE owner_id IS NULL LIMIT 1")).scalar():
+        conn.execute(text("UPDATE playlists SET owner_id = :id WHERE owner_id IS NULL"), {"id": admin_id})
+        conn.commit()
+
+    ep_cols = cols("episodes")
+    if "played" in ep_cols:
+        moved = conn.execute(text(
+            "INSERT OR IGNORE INTO episode_user_state (user_id, episode_id, played, play_position_seconds, last_played_at) "
+            "SELECT :id, id, COALESCE(played, 0), COALESCE(play_position_seconds, 0), last_played_at FROM episodes "
+            "WHERE played = 1 OR play_position_seconds > 0 OR last_played_at IS NOT NULL"
+        ), {"id": admin_id}).rowcount
+        # Zeroing is what makes the copy idempotent: a re-run selects nothing.
+        if moved:
+            conn.execute(text(
+                "UPDATE episodes SET played = 0, play_position_seconds = 0, last_played_at = NULL "
+                "WHERE played = 1 OR play_position_seconds > 0 OR last_played_at IS NOT NULL"
+            ))
+            conn.commit()
+        if moved:
+            log.info("Multi-user migration: moved listening state for %d episode(s) to the admin", moved)

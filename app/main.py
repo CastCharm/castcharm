@@ -1,10 +1,9 @@
 import logging
-import mimetypes
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -13,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 
-from app.database import init_db, SessionLocal
+from app.database import init_db, SessionLocal, get_db
 from app.limits import (
     MAX_BULK_IDS,
     MAX_IDS_IN_URL,
@@ -79,6 +78,7 @@ async def lifespan(app: FastAPI):
 
     init_db()
     _ensure_default_settings()
+    _reconcile_users_folder()
     _ensure_system_playlists()
     _cleanup_interrupted_downloads()
     start_scheduler()
@@ -95,7 +95,7 @@ async def lifespan(app: FastAPI):
 def _ensure_default_settings():
     """Create default GlobalSettings row if it doesn't exist."""
     from app.models import GlobalSettings
-    from app.routers.settings import DEFAULT_ID3_MAPPING
+    from app.models import DEFAULT_ID3_MAPPING
 
     db = SessionLocal()
     try:
@@ -106,12 +106,76 @@ def _ensure_default_settings():
         db.close()
 
 
+def _reconcile_users_folder():
+    """An upgraded library may already hold a podcast folder named "users" at
+    the download root — exactly where accounts' sandboxes now go. Move it to
+    "users (podcast)" (the name app.paths gives such a podcast)
+    and rewrite every file path that pointed into it, so the admin keeps
+    serving their own files and no account is created inside a podcast."""
+    import os
+    from sqlalchemy import text
+    from app.models import GlobalSettings
+    from app.paths import USERS_DIRNAME, library_root
+    db = SessionLocal()
+    try:
+        gs = db.query(GlobalSettings).first()
+        root = library_root(gs)
+        candidate = os.path.join(root, USERS_DIRNAME)
+        if not os.path.isdir(candidate):
+            return
+        # Once any account exists the folder is the accounts folder, whatever
+        # sits inside it (an account may be named cover.jpg) and whatever an
+        # old row says.
+        from app.models import User
+        from app.users import root_admin_id
+        if db.query(User.id).filter(User.storage_root != "").first() is not None:
+            return
+        # A podcast folder, as opposed to the accounts folder: it holds the
+        # FILES this app writes next to a podcast (a directory of that name
+        # is an account), or the root admin's episodes point into it. Feeds
+        # with a download_path override are excluded: their files sit
+        # wherever the override says, which may legitimately be here.
+        markers = ("castcharm.json", "complete-feed.xml", "cover.jpg", ".cover-source")
+        looks_like_podcast = any(os.path.isfile(os.path.join(candidate, m)) for m in markers)
+        if not looks_like_podcast:
+            prefix = candidate + os.sep
+            looks_like_podcast = db.execute(
+                text("SELECT 1 FROM episodes e JOIN feeds f ON f.id = e.feed_id "
+                     "WHERE f.owner_id = :admin AND (f.download_path IS NULL OR f.download_path = '') "
+                     "AND substr(e.file_path, 1, :n) = :p LIMIT 1"),
+                {"admin": root_admin_id(db), "n": len(prefix), "p": prefix}
+            ).scalar() is not None
+        if not looks_like_podcast:
+            return
+        target = os.path.join(root, f"{USERS_DIRNAME} (podcast)")
+        if os.path.exists(target):
+            log.warning("Both %s and %s exist; leaving the library as it is", candidate, target)
+            return
+        os.rename(candidate, target)
+        prefix = candidate + os.sep
+        n = db.execute(
+            text("UPDATE episodes SET file_path = :new || substr(file_path, :cut) "
+                 "WHERE substr(file_path, 1, :n) = :p"),
+            {"new": target + os.sep, "cut": len(prefix) + 1, "n": len(prefix), "p": prefix},
+        ).rowcount
+        db.commit()
+        log.info("Moved the podcast folder %s to %s (%d file path(s) updated) to make room for account folders",
+                 candidate, target, n)
+    except Exception as exc:
+        db.rollback()
+        log.warning("Could not reconcile the users folder: %s", exc)
+    finally:
+        db.close()
+
+
 def _ensure_system_playlists():
-    """Create the built-in "Get Caught Up" smart playlist if it is missing."""
+    """Every account gets its own built-in "Get Caught Up" smart playlist."""
+    from app.models import User
     from app.routers.playlists import ensure_system_playlists
     db = SessionLocal()
     try:
-        ensure_system_playlists(db)
+        for (uid,) in db.query(User.id).all():
+            ensure_system_playlists(db, uid)
     finally:
         db.close()
 
@@ -335,12 +399,23 @@ class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: StarletteRequest, call_next):
         path = request.url.path
         # Recorded so key-management endpoints can refuse API-key callers.
-        # See app/routers/api_keys.py.
+        # See app/routers/api_keys.py. user_id is set once resolved below;
+        # app.users.get_current_user turns it into the User row.
         request.state.auth_method = "none"
+        request.state.user_id = None
 
         # Non-API routes (SPA shell, static assets) are always served
         if not path.startswith("/api/"):
             return await call_next(request)
+
+        # Cross-site request forgery. The session cookie is SameSite=Strict,
+        # but "site" includes sibling subdomains and other ports on the same
+        # host, and an open instance has no cookie to withhold. Browsers say
+        # where a request came from in Sec-Fetch-Site, which no page can forge
+        # and a reverse proxy does not change; apps and scripts don't send it.
+        if request.method not in ("GET", "HEAD", "OPTIONS") and \
+                request.headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+            return JSONResponse(status_code=403, content={"detail": "Cross-site request refused"})
 
         # Auth/setup endpoints are always accessible
         if any(path.startswith(p) for p in _AUTH_EXEMPT_PREFIXES):
@@ -359,76 +434,46 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # the event loop, so each of them stalled every other request in the
         # process. Together those turned a burst of concurrent art requests into
         # pool exhaustion, 30-second waits and a cascade of 500s.
-        allowed, auth_method, api_key_id = await run_in_threadpool(
-            self._resolve_auth, request, path
-        )
-        if not allowed:
+        ident = await run_in_threadpool(self._resolve_auth, request)
+        if ident.user_id is None:
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Authentication required"},
             )
+        if ident.must_change_password:
+            # The admin who issued the password knows it, so until it is
+            # replaced it opens nothing but the change form (/api/auth/).
+            return JSONResponse(status_code=403, content={"detail": "Choose your own password first."})
 
-        request.state.auth_method = auth_method
-        if api_key_id is not None:
-            request.state.api_key_id = api_key_id
+        request.state.user_id = ident.user_id
+        request.state.auth_method = ident.auth_method
+        request.state.session_token = ident.session_token
+        if ident.api_key_id is not None:
+            request.state.api_key_id = ident.api_key_id
         return await call_next(request)
 
     @staticmethod
-    def _resolve_auth(request: StarletteRequest, path: str) -> tuple[bool, str, int | None]:
-        """Return (allowed, auth_method, api_key_id) using a short-lived session.
+    def _resolve_auth(request: StarletteRequest):
+        """Who is this? Runs in a worker thread with a short-lived session.
 
-        Runs in a worker thread. Everything that touches the database must stay
-        inside this function so the connection is returned to the pool the moment
-        the decision is made.
+        Everything that touches the database must stay inside this function so
+        the connection is returned to the pool the moment the decision is made.
+        The rules themselves live in app.users.resolve_identity, shared with
+        /api/status and the auth-exempt routes.
         """
-        from app.auth import (
-            API_KEY_FAILURE_LOG_THRESHOLD, COOKIE_NAME, extract_api_key,
-            is_api_enabled, is_auth_required, record_api_key_failure,
-            validate_api_key, validate_session,
-        )
-
+        from app.users import resolve_identity
         db = SessionLocal()
         try:
-            # API keys are checked before the session so that last_used_at is
-            # recorded even on instances with login turned off.
-            api_key = extract_api_key(request)
-            if api_key:
-                # Skip validation entirely when the master switch is off, so a
-                # disabled key never has its last_used_at touched.
-                key_id = validate_api_key(api_key, db) if is_api_enabled(db) else None
-                if key_id is not None:
-                    return True, "api_key", key_id
-                # Throttle the log — a hostile scanner cycling through guesses
-                # would otherwise emit a WARNING per request. First N failures
-                # in the window log at WARNING; the rest drop to DEBUG so the
-                # signal survives without drowning the log file.
-                client_host = request.client.host if request.client else "unknown"
-                count = record_api_key_failure(client_host)
-                if count <= API_KEY_FAILURE_LOG_THRESHOLD:
-                    log.warning("Rejected API key for %s from %s", path, client_host)
-                elif count == API_KEY_FAILURE_LOG_THRESHOLD + 1:
-                    log.warning(
-                        "Suppressing further bad-key warnings for %s (>%d in window)",
-                        client_host, API_KEY_FAILURE_LOG_THRESHOLD,
-                    )
-                else:
-                    log.debug("Rejected API key for %s from %s (throttled)", path, client_host)
-                # Fall through: a bad key is treated as no key, so an instance
-                # with login disabled stays as open as it was before.
-
-            if not is_auth_required(db):
-                return True, "none", None
-
-            token = request.cookies.get(COOKIE_NAME)
-            if token and validate_session(token, db):
-                return True, "session", None
-
-            return False, "none", None
+            return resolve_identity(request, db)
         finally:
             db.close()
 
 
 app.add_middleware(AuthMiddleware)
+
+# Outermost, so every layer below sees the real client address and scheme.
+from app.auth import ForwardedHeadersMiddleware  # noqa: E402
+app.add_middleware(ForwardedHeadersMiddleware)
 
 # API routers
 from app.routers import feeds, episodes, settings as settings_router, stats as stats_router  # noqa: E402
@@ -436,7 +481,11 @@ from app.routers.api_keys import router as api_keys_router  # noqa: E402
 from app.routers.auth import router as auth_router  # noqa: E402
 from app.routers.playlists import router as playlists_router  # noqa: E402
 from app.routers.player import router as player_router  # noqa: E402
+from app.routers.users import router as users_router  # noqa: E402
+from app.routers.shares import router as shares_router  # noqa: E402
 app.include_router(auth_router)
+app.include_router(users_router)
+app.include_router(shares_router)
 app.include_router(api_keys_router)
 app.include_router(feeds.router)
 app.include_router(episodes.router)
@@ -444,6 +493,10 @@ app.include_router(settings_router.router)
 app.include_router(stats_router.router)
 app.include_router(playlists_router)
 app.include_router(player_router)
+
+
+from app.users import require_permission as _require_permission  # noqa: E402
+_require_import = _require_permission("can_import")
 
 
 @app.exception_handler(OverflowError)
@@ -493,20 +546,9 @@ def get_status(request: StarletteRequest):
         # setup wizard can poll it. On a locked-down instance we don't want an
         # unauthenticated caller to fingerprint library size, so return only
         # the fields the login screen actually needs.
-        from app.auth import (
-            COOKIE_NAME, extract_api_key, is_api_enabled,
-            is_auth_required, validate_api_key, validate_session,
-        )
-        authenticated = not is_auth_required(db)
-        if not authenticated:
-            api_key = extract_api_key(request)
-            if api_key and is_api_enabled(db) and validate_api_key(api_key, db) is not None:
-                authenticated = True
-            else:
-                token = request.cookies.get(COOKIE_NAME)
-                if token and validate_session(token, db):
-                    authenticated = True
-        if not authenticated:
+        from app.users import resolve_identity
+        ident = resolve_identity(request, db)
+        if ident.user_id is None:
             return StatusOut(
                 scheduler_running=is_running(),
                 download_queue_size=0,
@@ -520,28 +562,28 @@ def get_status(request: StarletteRequest):
                 version=APP_VERSION,
             )
 
-        podcasts_total = db.query(func.count(Feed.id)).filter(Feed.primary_feed_id.is_(None)).scalar() or 0
-        feeds_total = db.query(func.count(Feed.id)).scalar() or 0
-        episodes_total = db.query(func.count(Episode.id)).scalar() or 0
-        episodes_downloaded = (
-            db.query(func.count(Episode.id)).filter(Episode.status == "downloaded").scalar() or 0
-        )
-        active_downloads = (
-            db.query(func.count(Episode.id)).filter(Episode.status == "downloading").scalar() or 0
-        )
-        download_queue_size = (
-            db.query(func.count(Episode.id)).filter(Episode.status == "queued").scalar() or 0
-        )
+        # Everything below is the caller's own view: the podcasts they own or
+        # are shared, nothing else. Instance-wide totals live on the Users page.
+        from app.access import accessible_feed_ids, accessible_primary_ids
+        from app.models import User
+        user = db.get(User, ident.user_id)
+        mine = accessible_feed_ids(db, user)
+        my_primaries = accessible_primary_ids(db, user)
+        podcasts_total = db.query(func.count(Feed.id)).filter(Feed.id.in_(my_primaries)).scalar() or 0
+        feeds_total = db.query(func.count(Feed.id)).filter(Feed.id.in_(mine)).scalar() or 0
+        ep_q = db.query(func.count(Episode.id)).filter(Episode.feed_id.in_(mine))
+        episodes_total = ep_q.scalar() or 0
+        episodes_downloaded = ep_q.filter(Episode.status == "downloaded").scalar() or 0
+        active_downloads = ep_q.filter(Episode.status == "downloading").scalar() or 0
+        download_queue_size = ep_q.filter(Episode.status == "queued").scalar() or 0
 
         storage = (
             db.query(func.sum(Episode.file_size))
-            .filter(Episode.status == "downloaded", Episode.file_size.isnot(None))
+            .filter(Episode.feed_id.in_(mine), Episode.status == "downloaded", Episode.file_size.isnot(None))
             .scalar() or 0
         )
 
-        episodes_failed = (
-            db.query(func.count(Episode.id)).filter(Episode.status == "failed").scalar() or 0
-        )
+        episodes_failed = ep_q.filter(Episode.status == "failed").scalar() or 0
 
         from app.activity import get_syncing_count, get_syncing_feed_ids, is_xml_regenerating, is_opml_generating, is_autoclean_running
         from app.scheduler import get_next_run_any, get_download_window_status
@@ -550,7 +592,7 @@ def get_status(request: StarletteRequest):
         # Primary feed IDs with any queued or active downloads (handles supplementary feeds)
         _active_feed_ids = [
             r[0] for r in db.query(Episode.feed_id)
-            .filter(Episode.status.in_(["queued", "downloading"]))
+            .filter(Episode.status.in_(["queued", "downloading"]), Episode.feed_id.in_(mine))
             .distinct().all()
         ]
         if _active_feed_ids:
@@ -575,7 +617,8 @@ def get_status(request: StarletteRequest):
             importing_count=get_active_import_count(),
             scanning=False,
             downloading_feed_ids=downloading_feed_ids,
-            syncing_feed_ids=get_syncing_feed_ids(),
+            syncing_feed_ids=[fid for fid in get_syncing_feed_ids()
+                              if fid in {r[0] for r in db.query(Feed.id).filter(Feed.id.in_(mine)).all()}],
             xml_regenerating=is_xml_regenerating(),
             opml_generating=is_opml_generating(),
             autoclean_running=is_autoclean_running(),
@@ -586,25 +629,43 @@ def get_status(request: StarletteRequest):
 
 
 @app.get("/api/system/browse-dirs", tags=["system"])
-def browse_dirs(path: str = Query(default="/")):
-    """List immediate subdirectories of a server-side path (for the setup folder picker)."""
+def browse_dirs(
+    path: str | None = Query(default=None),
+    user=Depends(_require_import),
+    db=Depends(get_db),
+):
+    """List immediate subdirectories of a server-side path (the setup folder
+    picker and the import dialog). Admins browse the server; an account with
+    the import permission browses only its own sandbox; nobody browses another
+    account's."""
     import os
-    from app.utils import assert_safe_path
+    from app.paths import assert_import_source, in_other_account, instance_settings, user_root, users_dir
+    gs = instance_settings(db)
+    users_real = os.path.realpath(users_dir(gs))
+    if not path:
+        path = "/" if user.role == "admin" else user_root(user, gs)
     path = os.path.normpath(path)
-    try:
-        path = assert_safe_path(path)
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Access to this directory is not permitted")
+    path = assert_import_source(path, user, db, browse=True)
     if not os.path.isdir(path):
         raise HTTPException(status_code=404, detail="Directory not found")
     entries = []
     try:
         for entry in sorted(os.scandir(path), key=lambda e: e.name.lower()):
-            if entry.is_dir() and not entry.name.startswith("."):
-                entries.append({"name": entry.name, "path": entry.path})
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            # Other accounts' folders are never listed; one's own is. users/
+            # itself is listed only for someone whose folder is in it, so they
+            # can step down into it.
+            if os.path.realpath(entry.path) == users_real:
+                if not user.storage_root:
+                    continue
+            elif in_other_account(entry.path, user, gs):
+                continue
+            entries.append({"name": entry.name, "path": entry.path})
     except PermissionError:
         pass  # return whatever we managed to collect before hitting a denied dir
-    parent = str(Path(path).parent) if path != "/" else None
+    floor = "/" if user.role == "admin" else os.path.realpath(user_root(user, gs))
+    parent = str(Path(path).parent) if path != floor else None
     return {"path": path, "parent": parent, "entries": entries}
 
 

@@ -1,12 +1,9 @@
 """Manual vs smart playlists, the built-in Get Caught Up list, and rule evaluation."""
 from datetime import datetime, timedelta
 
-from app.models import Episode, Feed, Playlist
-
-
-def _session():
-    import app.database as adb
-    return adb.SessionLocal()
+from app.models import Episode, EpisodeUserState, Playlist
+from tests.conftest import admin_id
+from tests.helpers import session as _session
 
 
 def _feed(client, title):
@@ -16,13 +13,23 @@ def _feed(client, title):
 
 
 def _episode(fid, title, days_ago, **kw):
+    """Insert a downloaded episode; `played=` / `play_position_seconds=` land in
+    the admin's own listening state, not on the shared episode row."""
+    played = kw.pop("played", None)
+    position = kw.pop("play_position_seconds", None)
     db = _session()
     try:
         e = Episode(feed_id=fid, title=title, guid=f"{fid}-{title}",
                     published_at=(datetime.utcnow() - timedelta(days=days_ago)) if days_ago is not None else None,
                     status=kw.pop("status", "downloaded"), duration=kw.pop("duration", "600"),
                     file_path=f"/nonexistent/{fid}-{title}.mp3", **kw)
-        db.add(e); db.commit(); return e.id
+        db.add(e); db.commit()
+        if played is not None or position is not None:
+            db.add(EpisodeUserState(user_id=admin_id(), episode_id=e.id, played=bool(played),
+                                    play_position_seconds=position or 0,
+                                    last_played_at=datetime.utcnow()))
+            db.commit()
+        return e.id
     finally:
         db.close()
 
@@ -124,7 +131,7 @@ def test_feed_playlists_migrate_to_smart(client):
     a = _feed(client, "A")
     db = _session()
     try:
-        db.add(Playlist(name="Old feed list", type="feed", feed_id=a, filter="unplayed")); db.commit()
+        db.add(Playlist(owner_id=admin_id(), name="Old feed list", type="feed", feed_id=a, filter="unplayed")); db.commit()
     finally:
         db.close()
     import app.database as adb

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Feed, Episode
 from app.utils import sanitize_filename, get_group_feed_ids
+from app.paths import open_for_writing
 
 _sanitize_filename = sanitize_filename  # alias for modules that import from here
 
@@ -148,6 +149,6 @@ def write_feed_xml(primary_feed_id: int, db: Session, folder: str) -> str:
     xml_content = build_clean_feed_xml(primary_feed_id, db)
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "complete-feed.xml")
-    with open(path, "w", encoding="utf-8") as f:
+    with open_for_writing(path, "w", encoding="utf-8") as f:
         f.write(xml_content)
     return path

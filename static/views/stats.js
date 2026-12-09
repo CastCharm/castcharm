@@ -21,7 +21,7 @@ function _art(image_url) {
     <div style="position:absolute;inset:0;border-radius:5px;background:var(--bg-3);
                 display:flex;align-items:center;justify-content:center">${icon}</div>
     ${image_url
-      ? `<img src="${image_url}"
+      ? `<img src="${escHTML(image_url)}"
               style="position:absolute;inset:0;width:100%;height:100%;
                      object-fit:cover;border-radius:5px" />`
       : ""}
@@ -33,22 +33,47 @@ function _art(image_url) {
 // Entry point
 // ============================================================
 
+// Where the numbers come from. The Stats page uses the signed-in account's
+// own view; the Users page points this at another account's (admin only).
+let _statsSource = null;
+
+function _defaultStatsSource() {
+  const own = window._auth?.auth_enabled;
+  return {
+    getStats: () => API.getStats(),
+    getFeedStats: (id) => API.getFeedStats(id),
+    scopeLabel: own ? "Your library" : "Library-wide analytics",
+    linkFeeds: true,
+  };
+}
+
 async function viewStats() {
-  _statsFocusFeedId = null;
   const content = document.getElementById("content");
-  content.innerHTML = `<div class="loading-spinner"><div class="spinner"></div></div>`;
-
-  _statsGlobalData = await API.getStats();
-
   content.innerHTML = `
     <div class="page" style="max-width:1100px">
       <div class="page-header" style="margin-bottom:16px">
         <div>
           <div class="page-title">Statistics</div>
-          <div class="page-subtitle" id="stats-scope-label">Library-wide analytics</div>
+          <div class="page-subtitle" id="stats-scope-label">${_defaultStatsSource().scopeLabel}</div>
         </div>
       </div>
+      <div id="stats-host"><div class="loading-spinner"><div class="spinner"></div></div></div>
+    </div>`;
+  await renderStatsInto(document.getElementById("stats-host"), _defaultStatsSource());
+}
 
+// Draw the whole stats block (overview cards + By Podcast table) into *host*
+// from *source* ({getStats, getFeedStats, scopeLabel, linkFeeds}). One block
+// per page: the ids inside are fixed.
+async function renderStatsInto(host, source) {
+  _statsSource = { linkFeeds: true, ...source };
+  _statsFocusFeedId = null;
+  host.innerHTML = `<div class="loading-spinner"><div class="spinner"></div></div>`;
+
+  _statsGlobalData = await _statsSource.getStats();
+
+  host.innerHTML = `
+      ${document.getElementById("stats-scope-label") ? "" : `<div class="page-subtitle" id="stats-scope-label" style="margin-bottom:12px">${escHTML(_statsSource.scopeLabel)}</div>`}
       <div id="stats-overview"></div>
 
       <div class="card" style="margin-top:16px">
@@ -58,8 +83,7 @@ async function viewStats() {
             ? `<div class="empty-state"><div class="empty-state-title">No data yet</div></div>`
             : _feedTable(_statsGlobalData.by_feed)}
         </div>
-      </div>
-    </div>`;
+      </div>`;
 
   _renderOverview(_statsGlobalData, null);
   _renderStatsRows();   // tbody is an empty shell; rows come from the model
@@ -259,8 +283,9 @@ function _renderOverviewInner(data, feedTitle) {
   const showDiskDl  = isGlobal && data.by_feed.length > 1;
   const showOverlay = isGlobal && (data.feed_durations || []).filter(f => f.durations.length >= 1).length >= 2;
 
-  document.getElementById("stats-scope-label").textContent =
-    isGlobal ? "Library-wide analytics" : `Showing stats for: ${feedTitle}`;
+  const scope = document.getElementById("stats-scope-label");
+  if (scope) scope.textContent =
+    isGlobal ? (_statsSource?.scopeLabel || "Library-wide analytics") : `Showing stats for: ${feedTitle}`;
 
   document.getElementById("stats-overview").innerHTML = `
     <div id="sc-kpi" class="stats-grid" style="margin-bottom:16px">${_buildKpiHtml(s)}</div>
@@ -312,7 +337,7 @@ window.toggleFeedFocus = async function (feedId) {
   _updateFocusButtons(feedId);
 
   // Start the fetch immediately so it runs in parallel with the animations
-  const fetchPromise = API.getFeedStats(feedId);
+  const fetchPromise = (_statsSource || _defaultStatsSource()).getFeedStats(feedId);
 
   // 1. Scroll to top
   contentEl.scrollTo({ top: 0, behavior: "smooth" });
@@ -323,7 +348,8 @@ window.toggleFeedFocus = async function (feedId) {
 
   // 3. Show spinner — fetch is in flight while we waited for animations
   _showOverviewSpinner();
-  document.getElementById("stats-scope-label").textContent = title;
+  const scopeEl = document.getElementById("stats-scope-label");
+  if (scopeEl) scopeEl.textContent = title;
 
   try {
     const d = await fetchPromise;
@@ -597,7 +623,7 @@ function _durationOverlayChart(feedDurations) {
   const legend = feedData.map(({ title, color }) =>
     `<div style="display:flex;align-items:center;gap:5px;font-size:11px;min-width:0">
       <span style="width:16px;height:3px;background:${color};border-radius:2px;flex-shrink:0;display:inline-block"></span>
-      <span style="color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${title}</span>
+      <span style="color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHTML(title)}</span>
     </div>`
   ).join("");
 
@@ -816,7 +842,7 @@ function _donutChart(items, fmtVal) {
     const pct = Math.round(s.value / total * 100);
     return `<div style="display:flex;align-items:flex-start;gap:6px;font-size:11px;min-width:0;margin-bottom:5px">
       <span style="width:9px;height:9px;border-radius:2px;background:${_DONUT_COLORS[i % _DONUT_COLORS.length]};flex-shrink:0;margin-top:2px"></span>
-      <span style="color:var(--text-2);flex:1;min-width:0;line-height:1.35">${s.label}</span>
+      <span style="color:var(--text-2);flex:1;min-width:0;line-height:1.35">${escHTML(s.label)}</span>
       <span style="color:var(--text-3);flex-shrink:0;font-variant-numeric:tabular-nums">${pct}%</span>
       <span style="color:var(--text-3);flex-shrink:0;font-variant-numeric:tabular-nums;min-width:48px;text-align:right">${fmtVal(s.value)}</span>
     </div>`;
@@ -848,7 +874,9 @@ function _feedRow(f) {
       <td>
         <div style="display:flex;align-items:center;gap:8px">
           ${_art(f.image_url)}
-          <a href="#/feeds/${f.feed_id}" style="color:var(--text);font-weight:500;font-size:13px">${escHTML(f.title)}</a>
+          ${_statsSource?.linkFeeds === false
+            ? `<span style="color:var(--text);font-weight:500;font-size:13px">${escHTML(f.title)}</span>`
+            : `<a href="#/feeds/${f.feed_id}" style="color:var(--text);font-weight:500;font-size:13px">${escHTML(f.title)}</a>`}
         </div>
       </td>
       <td style="text-align:right;color:var(--text-2);font-size:13px">

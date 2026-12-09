@@ -1,14 +1,9 @@
 """Listen-in-order: start point, stepping, idempotent played, next_up."""
 from datetime import datetime, timedelta
 
-import pytest
 
 from app.models import Episode, Feed
-
-
-def _session():
-    import app.database as adb
-    return adb.SessionLocal()
+from tests.helpers import session as _session
 
 
 _counter = [0]
@@ -123,10 +118,11 @@ def test_serial_feed_autodetects_only_when_unset(client, monkeypatch):
     <item><title>One</title><guid>s1</guid><enclosure url="https://x.test/1.mp3" type="audio/mpeg" length="1"/></item>
     </channel></rss>"""
     real_parse = feedparser.parse
-    monkeypatch.setattr(rp.feedparser, "parse", lambda src, *a, **k: real_parse(xml))
+    monkeypatch.setattr(rp, "_parse_remote", lambda src, *a, **k: (real_parse(xml), False))
     db = _session()
     try:
-        f = Feed(title="Serial Show", url="https://x.test/feed.xml")
+        from tests.conftest import admin_id
+        f = Feed(owner_id=admin_id(), title="Serial Show", url="https://x.test/feed.xml")
         db.add(f); db.commit()
         sync_feed_episodes(f, db)
         assert f.play_order == "oldest"

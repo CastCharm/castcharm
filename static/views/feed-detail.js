@@ -569,7 +569,7 @@ function _syncDownloadButtons(ep, delta) {
   if (!state?.feed) return;
   // Only pending/failed episodes with a download URL affect the downloadable pool.
   // delta = +1 when hiding (episode leaves pool), -1 when unhiding (joins pool).
-  if ((ep.status !== "pending" && ep.status !== "failed") || !ep.enclosure_url) return;
+  if ((ep.status !== "pending" && ep.status !== "failed") || !ep.has_enclosure) return;
 
   state.feed.available_count = Math.max(0, (state.feed.available_count || 0) - delta);
   if (!ep.played && !(ep.play_position_seconds > 0)) {
@@ -612,6 +612,31 @@ function _wireFileUpdatesBtn(feedId) {
     }
   });
 }
+
+// What the signed-in account may do with a podcast. No permissions object
+// means the caller's own row: everything. (The server enforces regardless.)
+function _P(feed) {
+  const p = feed && feed.permissions;
+  return (p && Object.keys(p).length)
+    ? p
+    : { can_download: true, can_manage_files: true, can_edit_metadata: true, can_manage_feed: true };
+}
+
+function _permSummary(p) {
+  const v = ["listen"];
+  if (p.can_download) v.push("download");
+  if (p.can_manage_files) v.push("manage files");
+  if (p.can_edit_metadata) v.push("edit details");
+  if (p.can_manage_feed) v.push("change settings");
+  return "You can " + (v.length > 1 ? v.slice(0, -1).join(", ") + " and " + v[v.length - 1] : v[0]) + ".";
+}
+
+const _SHARE_FLAGS = [
+  ["can_download",      "Download",  "Queue and cancel downloads"],
+  ["can_manage_files",  "Files",     "Delete files, rename, run cleanup"],
+  ["can_edit_metadata", "Details",   "Titles, numbers, artwork, ID3 tags, hide episodes"],
+  ["can_manage_feed",   "Settings",  "Feed settings, sync, pause, unlink supplementary feeds"],
+];
 
 async function viewFeedDetail(feedId) {
   // Cancel any in-flight polls from a previous view
@@ -665,6 +690,13 @@ async function viewFeedDetail(feedId) {
   // Store ID3 tag definitions globally so the tags modal can use them
   window._id3TagDefs = id3Tags;
 
+  const P = _P(feed);
+  const isOwner = feed.is_owner !== false;
+  // Re-read the account's permissions for this visit: an admin may have
+  // changed them since the app booted.
+  try { window._auth = await API.getAuthStatus(); } catch (_) {}
+  const canImport = isAdmin() || !!window._auth?.permissions?.can_import;
+
   const content = document.getElementById("content");
   content.innerHTML = `
     <div class="page">
@@ -676,12 +708,12 @@ async function viewFeedDetail(feedId) {
       <div class="feed-header">
         <div class="feed-header-art">${_feedHeaderArtHtml(feed)}</div>
         <div class="feed-header-info">
-          <div class="feed-header-title">${escHTML(feed.title || feed.url)}</div>
+          <div class="feed-header-title">${escHTML(feed.title || feed.url)}${isOwner ? "" : ` <span class="badge badge-default" style="vertical-align:middle;font-size:11px" title="${_permSummary(P)}">Shared by ${escHTML(feed.owner_username || "")}</span>`}</div>
           <div class="feed-header-author">${escHTML(feed.author || "")}</div>
           <div class="feed-last-checked">
             ${feed.last_checked
               ? `Last checked ${fmtDateTime(feed.last_checked)}`
-              : "Never checked"}
+              : "Never checked"}${isOwner ? "" : ` · ${_permSummary(P)}`}
           </div>
           <div class="feed-header-stats">
             <span class="feed-stat">${feed.episode_count} episode${feed.episode_count !== 1 ? "s" : ""}</span>
@@ -709,17 +741,19 @@ async function viewFeedDetail(feedId) {
               <span id="btn-play-feed-label">${_playFeedLabel(feed)}</span>
             </button>
             <span id="feed-next-up" class="feed-next-up">${_nextUpText(feed)}</span>
+            ${P.can_manage_feed ? `
             <button class="btn btn-primary btn-sm" id="btn-sync-feed">
               ${svg('<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>')}
               Sync Feed
             </button>
             <button class="btn btn-ghost btn-sm" id="btn-toggle-active">
               ${feed.active ? "Pause Feed" : "Resume Feed"}
-            </button>
-            ${feed.needs_rename ? `<button class="btn btn-ghost btn-sm" id="btn-update-filenames">
+            </button>` : ""}
+            ${feed.needs_rename && P.can_manage_files ? `<button class="btn btn-ghost btn-sm" id="btn-update-filenames">
               ${svg('<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>')}
               Apply File Updates
             </button>` : ""}
+            ${isOwner ? `
             <div class="ep-more-wrap" id="import-menu-wrap">
               <button class="btn btn-ghost btn-sm" id="btn-import-menu">
                 ${svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>')}
@@ -731,17 +765,19 @@ async function viewFeedDetail(feedId) {
                   ${svg('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><polyline points="12 18 12 12"/><polyline points="9 15 12 12 15 15"/>',  'width="14" height="14"')}
                   Upload Feed XML…
                 </button>
-                <button id="btn-import-files">
+                ${canImport ? `<button id="btn-import-files">
                   ${svg('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',  'width="14" height="14"')}
                   Import from Path…
-                </button>
-                <button id="btn-download-clean-rss">
+                </button>` : ""}
+                ${isOwner ? `<button id="btn-download-clean-rss">
                   ${svg('<path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/>',  'width="14" height="14"')}
                   Export Complete RSS Feed Archive
-                </button>
+                </button>` : ""}
               </div>
-            </div>
-            <button class="btn btn-danger btn-sm" id="btn-delete-feed">Delete Feed</button>
+            </div>` : ""}
+            ${isOwner
+              ? `<button class="btn btn-danger btn-sm" id="btn-delete-feed">Delete Feed</button>`
+              : `<button class="btn btn-ghost btn-sm" id="btn-leave-feed">Remove from my library</button>`}
           </div>
         </div>
       </div>
@@ -749,7 +785,8 @@ async function viewFeedDetail(feedId) {
       <!-- Import banner (shown when an import is running or just finished) -->
       <div id="import-banner" style="display:none"></div>
 
-      <!-- Settings panel -->
+      <!-- Settings panel: owner or a sharee with the settings/details flag -->
+      ${(P.can_manage_feed || P.can_edit_metadata) ? `
       <div class="panel" id="settings-panel">
         <div class="panel-header" data-action="toggle-panel" data-panel="settings-panel">
           <div class="panel-header-title">
@@ -768,26 +805,28 @@ async function viewFeedDetail(feedId) {
                      value="${escHTML(feed.title || "")}" placeholder="${escHTML(feed.url)}" />
               <div class="form-hint">Change the display name for this podcast.</div>
             </div>
+            ${isOwner ? `
             <div class="form-group">
               <label class="form-label">Feed URL</label>
               <input class="form-control" name="url" type="url"
-                     value="${feed.url}" />
+                     value="${escHTML(feed.url)}" />
               <div class="form-hint">Changing this will not affect existing episodes — future syncs will use the new URL.</div>
-            </div>
+            </div>` : ""}
 
             <div class="form-row">
+              ${isOwner && isAdmin() ? `
               <div class="form-group">
                 <label class="form-label">Download Path Override</label>
                 <input class="form-control" name="download_path"
                        value="${feed.download_path || ""}"
                        placeholder="Leave blank to use global default" />
                 <div class="form-hint">Absolute path inside the container, e.g. /downloads/tech</div>
-              </div>
+              </div>` : ""}
               <div class="form-group">
                 <label class="form-label">Check Interval (minutes)</label>
                 <input class="form-control" name="check_interval" type="number" min="1"
                        value="${feed.check_interval || ""}" data-numeric="1"
-                       placeholder="Global default (${settings.check_interval} min)" />
+                       placeholder="Global default${settings.check_interval ? ` (${settings.check_interval} min)` : ""}" />
               </div>
             </div>
 
@@ -952,7 +991,10 @@ async function viewFeedDetail(feedId) {
         </div>
       </div>
 
+      ` : ""}
+
       <!-- Supplementary feeds -->
+      ${P.can_manage_feed ? `
       <div class="panel ${supplementary.length > 0 ? "open" : ""}" id="supplementary-panel">
         <div class="panel-header" data-action="toggle-panel" data-panel="supplementary-panel">
           <div class="panel-header-title">
@@ -975,15 +1017,15 @@ async function viewFeedDetail(feedId) {
                 <div class="episode-item" style="padding:8px 0;border-bottom:1px solid var(--border)" id="sf-${sf.id}">
                   <div class="episode-art" style="width:32px;height:32px;flex-shrink:0">
                     ${sf.image_url
-                      ? `<img src="${sf.image_url}" style="width:32px;height:32px;border-radius:4px;object-fit:cover" /><div class="episode-art-placeholder" style="width:32px;height:32px;display:none">${_PODCAST_SVG}</div>`
+                      ? `<img src="${_safeImgUrl(sf.image_url)}" style="width:32px;height:32px;border-radius:4px;object-fit:cover" /><div class="episode-art-placeholder" style="width:32px;height:32px;display:none">${_PODCAST_SVG}</div>`
                       : `<div class="episode-art-placeholder" style="width:32px;height:32px">${_PODCAST_SVG}</div>`}
                   </div>
                   <div class="episode-info">
-                    <div class="episode-title" style="font-size:13px">${sf.title || sf.url}</div>
+                    <div class="episode-title" style="font-size:13px">${escHTML(sf.title || sf.url)}</div>
                     <div class="episode-meta">
                       <span>${sf.episode_count} episodes${sf.skipped_count > 0 ? ` (${sf.skipped_count} duplicate${sf.skipped_count === 1 ? "" : "s"})` : ""}</span>
                       <span>${sf.downloaded_count} downloaded</span>
-                      ${sf.last_error ? `<span style="color:var(--error)">⚠ ${sf.last_error.slice(0,60)}</span>` : ""}
+                      ${sf.last_error ? `<span style="color:var(--error)">⚠ ${escHTML(sf.last_error.slice(0,60))}</span>` : ""}
                     </div>
                   </div>
                   <div class="episode-actions">
@@ -991,15 +1033,47 @@ async function viewFeedDetail(feedId) {
                   </div>
                 </div>`).join("")}
           </div>
+          ${isOwner ? `
           <div style="display:flex;gap:8px;margin-top:12px">
             <input class="form-control" id="supplementary-url-input" placeholder="RSS feed URL" style="flex:1" />
             <button class="btn btn-primary btn-sm" id="btn-add-supplementary">Add</button>
-          </div>
+          </div>` : ""}
           ${feed.primary_feed_id ? `<div class="form-hint" style="margin-top:8px;color:var(--warning)">
             This feed is itself a supplementary feed linked to another podcast.
           </div>` : ""}
         </div>
       </div>
+
+      ` : ""}
+
+      <!-- Sharing: the owner decides who else may listen, and what they may touch -->
+      ${isOwner && window._auth?.auth_enabled ? `
+      <div class="panel ${(feed.shared_with || []).length ? "open" : ""}" id="sharing-panel">
+        <div class="panel-header" data-action="toggle-panel" data-panel="sharing-panel">
+          <div class="panel-header-title">
+            ${svg('<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>', 'width="16" height="16"')}
+            Sharing
+            <span class="badge badge-default" id="share-count">${(feed.shared_with || []).length}</span>
+          </div>
+          <svg class="panel-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+        </div>
+        <div class="panel-body">
+          ${feed.primary_feed_id ? `<div class="form-hint">Sharing is managed on the primary podcast.</div>` : `
+          <div class="form-hint" style="margin-bottom:10px">
+            People you share with can listen and keep their own progress. Tick a box to let them do more.
+            Only you can delete this podcast or change who it's shared with.
+          </div>
+          <div id="share-table-host" style="overflow-x:auto"></div>
+          <div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap">
+            <select class="form-control" id="share-user-select" style="max-width:240px"></select>
+            <button class="btn btn-ghost btn-sm" id="btn-share-add">Share</button>
+            <span class="form-hint" id="share-add-hint" style="margin:0"></span>
+          </div>`}
+        </div>
+      </div>
+      ` : ""}
 
       <!-- Episodes list -->
       <div class="panel open" id="episodes-panel">
@@ -1021,7 +1095,7 @@ async function viewFeedDetail(feedId) {
           <!-- Quick actions: Mark all as played + Download (collapse with panel) -->
           <div id="episodes-quick-actions" data-action="stop-prop">
             ${feed.episode_count > 0 ? `<button class="btn btn-ghost btn-sm" id="btn-mark-all-played">Mark all as played</button>` : ""}
-            <span id="dl-btn-area">${_buildDlBtnHtml(feed, initialQueueCount)}</span>
+            <span id="dl-btn-area">${P.can_download ? _buildDlBtnHtml(feed, initialQueueCount) : ""}</span>
           </div>
           <!-- Select bar -->
           <div id="select-bar" data-action="stop-prop">
@@ -1035,22 +1109,22 @@ async function viewFeedDetail(feedId) {
                 ${svg('<polyline points="6 9 12 15 18 9"/>', 'width="12" height="12"')}
               </button>
               <div class="ep-more-dropdown" style="left:0;right:auto;min-width:180px">
-                <button id="bulk-btn-download" data-action="bulk-act-close-download">
+                ${P.can_download ? `<button id="bulk-btn-download" data-action="bulk-act-close-download">
                   ${svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>', 'width="14" height="14"')}
                   Download
-                </button>
+                </button>` : ""}
                 <button id="bulk-btn-played" data-action="bulk-act-close-played">
                   ${svg('<polyline points="20 6 9 17 4 12"/>', 'width="14" height="14" stroke-width="3.5"')}
                   <span id="bulk-btn-played-label">Mark Played</span>
                 </button>
-                <button id="bulk-btn-hidden" data-action="bulk-act-close-hidden">
+                ${P.can_edit_metadata ? `<button id="bulk-btn-hidden" data-action="bulk-act-close-hidden">
                   ${svg('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>', 'width="14" height="14"')}
                   <span id="bulk-btn-hidden-label">Hide</span>
-                </button>
-                <button id="bulk-btn-delete" style="color:var(--error)" data-action="bulk-act-close-delete">
+                </button>` : ""}
+                ${P.can_manage_files ? `<button id="bulk-btn-delete" style="color:var(--error)" data-action="bulk-act-close-delete">
                   ${svg('<path d="M3 6h18"/><path d="M8 4h8"/><path d="M5 6l1.5 15h11L19 6"/>', 'width="14" height="14"')}
                   Delete Files
-                </button>
+                </button>` : ""}
               </div>
             </div>
           </div>
@@ -1110,7 +1184,7 @@ async function viewFeedDetail(feedId) {
   window._onPlayerEpisodeStarted = () => { _refreshNextUp(); };
   window._onPlayerEpisodeStopped = () => { _refreshNextUp(); };
 
-  document.getElementById("btn-sync-feed").addEventListener("click", async () => {
+  document.getElementById("btn-sync-feed")?.addEventListener("click", async () => {
     try {
       await API.syncFeed(id);
       updateStatus();
@@ -1214,7 +1288,7 @@ async function viewFeedDetail(feedId) {
     }
   });
 
-  document.getElementById("btn-toggle-active").addEventListener("click", async () => {
+  document.getElementById("btn-toggle-active")?.addEventListener("click", async () => {
     try {
       await API.updateFeed(id, { active: !feed.active });
       feed.active = !feed.active;
@@ -1226,11 +1300,11 @@ async function viewFeedDetail(feedId) {
     } catch (e) { Toast.error(e.message); }
   });
 
-  document.getElementById("btn-choose-cover").addEventListener("click", () => {
+  document.getElementById("btn-choose-cover")?.addEventListener("click", () => {
     document.getElementById("feed-cover-file").click();
   });
 
-  document.getElementById("feed-cover-file").addEventListener("change", async (e) => {
+  document.getElementById("feed-cover-file")?.addEventListener("change", async (e) => {
     const file = e.target.files[0];
     // Cleared so that re-picking the same file fires "change" again — after a
     // rejected upload the obvious next move is to retry the same file, and the
@@ -1310,24 +1384,24 @@ async function viewFeedDetail(feedId) {
   if (document.getElementById("btn-update-filenames")) _wireFileUpdatesBtn(id);
 
   // Import / Archive dropdown menu
-  document.getElementById("btn-import-menu").addEventListener("click", (e) => {
+  document.getElementById("btn-import-menu")?.addEventListener("click", (e) => {
     e.stopPropagation();
     const wrap = document.getElementById("import-menu-wrap");
     wrap.toggleAttribute("data-open");
   });
 
-  document.getElementById("btn-upload-feed-xml").addEventListener("click", () => {
-    document.getElementById("import-menu-wrap").removeAttribute("data-open");
+  document.getElementById("btn-upload-feed-xml")?.addEventListener("click", () => {
+    document.getElementById("import-menu-wrap")?.removeAttribute("data-open");
     showUploadFeedXmlModal(id, feed);
   });
 
-  document.getElementById("btn-import-files").addEventListener("click", () => {
-    document.getElementById("import-menu-wrap").removeAttribute("data-open");
+  document.getElementById("btn-import-files")?.addEventListener("click", () => {
+    document.getElementById("import-menu-wrap")?.removeAttribute("data-open");
     showImportFilesModal(id, feed);
   });
 
-  document.getElementById("btn-download-clean-rss").addEventListener("click", () => {
-    document.getElementById("import-menu-wrap").removeAttribute("data-open");
+  document.getElementById("btn-download-clean-rss")?.addEventListener("click", () => {
+    document.getElementById("import-menu-wrap")?.removeAttribute("data-open");
     window.location.href = `/api/feeds/${id}/clean-rss`;
   });
 
@@ -1348,11 +1422,26 @@ async function viewFeedDetail(feedId) {
     showRenumberModal(id);
   });
 
-  document.getElementById("btn-delete-feed").addEventListener("click", () => {
+  document.getElementById("btn-delete-feed")?.addEventListener("click", () => {
     showDeleteFeedModal(feed);
   });
+  document.getElementById("btn-leave-feed")?.addEventListener("click", () => {
+    showLeaveFeedModal(feed);
+  });
 
-  document.getElementById("btn-add-supplementary").addEventListener("click", async () => {
+  // A sharee with only the details flag edits the title and artwork; every
+  // other control belongs to the settings flag and is hidden from them.
+  if (!P.can_manage_feed && P.can_edit_metadata) {
+    const sform = document.getElementById("feed-settings-form");
+    for (const el of Array.from(sform?.children || [])) {
+      if (el.tagName === "BUTTON" || el.querySelector('[name="title"], #feed-cover-file')) continue;
+      if (el.querySelector("button[type=submit]")) continue;
+      el.style.display = "none";
+    }
+  }
+  if (isOwner && window._auth?.auth_enabled && !feed.primary_feed_id) _wireSharing(id, feed);
+
+  document.getElementById("btn-add-supplementary")?.addEventListener("click", async () => {
     const input = document.getElementById("supplementary-url-input");
     const url = input.value.trim();
     if (!url) return;
@@ -1372,15 +1461,15 @@ async function viewFeedDetail(feedId) {
             <div class="episode-item" style="padding:8px 0;border-bottom:1px solid var(--border)" id="sf-${sf.id}">
               <div class="episode-art" style="width:32px;height:32px;flex-shrink:0">
                 ${sf.image_url
-                  ? `<img src="${sf.image_url}" style="width:32px;height:32px;border-radius:4px;object-fit:cover" /><div class="episode-art-placeholder" style="width:32px;height:32px;display:none">${_PODCAST_SVG}</div>`
+                  ? `<img src="${_safeImgUrl(sf.image_url)}" style="width:32px;height:32px;border-radius:4px;object-fit:cover" /><div class="episode-art-placeholder" style="width:32px;height:32px;display:none">${_PODCAST_SVG}</div>`
                   : `<div class="episode-art-placeholder" style="width:32px;height:32px">${_PODCAST_SVG}</div>`}
               </div>
               <div class="episode-info">
-                <div class="episode-title" style="font-size:13px">${sf.title || sf.url}</div>
+                <div class="episode-title" style="font-size:13px">${escHTML(sf.title || sf.url)}</div>
                 <div class="episode-meta">
                   <span>${sf.episode_count} episodes${sf.skipped_count > 0 ? ` (${sf.skipped_count} duplicate${sf.skipped_count === 1 ? "" : "s"})` : ""}</span>
                   <span>${sf.downloaded_count} downloaded</span>
-                  ${sf.last_error ? `<span style="color:var(--error)">⚠ ${sf.last_error.slice(0, 60)}</span>` : ""}
+                  ${sf.last_error ? `<span style="color:var(--error)">⚠ ${escHTML(sf.last_error.slice(0, 60))}</span>` : ""}
                 </div>
               </div>
               <div class="episode-actions">
@@ -1703,13 +1792,13 @@ async function viewFeedDetail(feedId) {
     });
   }
 
-  // ID3 toggle visibility
-  document.querySelector('[name="id3_enabled"]').addEventListener("change", (e) => {
+  // ID3 toggle visibility (the settings panel is absent for a listen-only sharee)
+  document.querySelector('[name="id3_enabled"]')?.addEventListener("change", (e) => {
     document.getElementById("id3-section").style.display = e.target.checked ? "" : "none";
   });
 
   // Settings form submit
-  document.getElementById("feed-settings-form").addEventListener("submit", async (e) => {
+  document.getElementById("feed-settings-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const form = e.target;
     const raw = collectForm(form);
@@ -1746,6 +1835,18 @@ async function viewFeedDetail(feedId) {
     };
     if (raw.download_path) payload.download_path = raw.download_path;
     if (raw.check_interval) payload.check_interval = raw.check_interval;
+    if (!isOwner) { delete payload.url; delete payload.download_path; }
+    if (!P.can_manage_feed) {
+      // Details only: the server refuses the rest, so do not send it.
+      for (const k of Object.keys(payload)) if (k !== "title") delete payload[k];
+      try {
+        const updated = await API.updateFeed(id, payload);
+        Toast.success("Feed title saved");
+        const hdr = document.querySelector(".feed-header-title");
+        if (hdr && hdr.firstChild) hdr.firstChild.textContent = updated.title || updated.url;
+      } catch (err) { Toast.error(err.message); }
+      return;
+    }
 
     // Validate per-feed autoclean: mode="recent" requires a count
     if (!settings.autoclean_enabled && raw.autoclean_enabled
@@ -1785,7 +1886,8 @@ async function viewFeedDetail(feedId) {
   // Show import status banner if an import is running or recently finished.
   // We call the shared helper directly; it can also be triggered post-modal to avoid
   // a full page reload when a new import is started from the Import Files dialog.
-  _pollImportBanner(id);
+  // Imports are the owner's (the status names their server paths).
+  if (isOwner) _pollImportBanner(id);
 
   // Initialize "+" button states based on playlist membership
   API.getFeedPlaylistMemberships(id).then(({ episode_ids }) => {
@@ -1976,6 +2078,7 @@ function episodeRow(ep, feed, { draggable: isDraggable = false, hideSeqNumber = 
   const _notesOpen = _st.notesOpen?.has(ep.id) ? " data-notes-open" : "";
 
   const imgSrc = ep.custom_image_url || ep.episode_image_url || feed?.custom_image_url || feed?.image_url || ep.feed_image_url || "";
+  const P = (ep.permissions && Object.keys(ep.permissions).length) ? ep.permissions : _P(feed);
   const isDownloaded = ep.status === "downloaded";
   const isActive = ep.status === "downloading" || ep.status === "queued";
 
@@ -2016,51 +2119,52 @@ function episodeRow(ep, feed, { draggable: isDraggable = false, hideSeqNumber = 
       <input type="checkbox" class="bulk-check ep-checkbox" data-ep-id="${ep.id}" data-action="bulk-toggle"${_checked} />
       <div class="episode-art">
         ${imgSrc
-          ? `<img src="${imgSrc}" alt="" loading="lazy" /><div class="episode-art-placeholder" style="display:none">${_PODCAST_SVG}</div>`
+          ? `<img src="${escHTML(imgSrc)}" alt="" loading="lazy" /><div class="episode-art-placeholder" style="display:none">${_PODCAST_SVG}</div>`
           : `<div class="episode-art-placeholder">${_PODCAST_SVG}</div>`}
       </div>
       <div class="episode-info">
         <div class="episode-title" style="text-decoration:line-through">${escHTML(ep.title || "Untitled")}</div>
         <div class="episode-meta">
           <span>${fmt(ep.published_at, ep.date_is_approximate)}</span>
-          ${ep.duration ? `<span><span class="meta-label">Runtime</span> ${ep.duration}</span>` : ""}
+          ${ep.duration ? `<span><span class="meta-label">Runtime</span> ${escHTML(ep.duration)}</span>` : ""}
           <span class="badge badge-default">Hidden</span>
         </div>
       </div>
       <div class="episode-actions">
-        <button class="btn btn-ghost btn-sm" title="Unhide episode"
-                data-action="unhide-episode" data-ep-id="${ep.id}">Unhide</button>
+        ${P.can_edit_metadata ? `<button class="btn btn-ghost btn-sm" title="Unhide episode"
+                data-action="unhide-episode" data-ep-id="${ep.id}">Unhide</button>` : ""}
       </div>
     </div>`;
   }
 
   // Art area: clickable to upload image only when downloaded
   const artContent = imgSrc
-    ? `<img src="${imgSrc}" alt="" loading="lazy" /><div class="episode-art-placeholder" style="display:none">${_PODCAST_SVG}</div>`
+    ? `<img src="${escHTML(imgSrc)}" alt="" loading="lazy" /><div class="episode-art-placeholder" style="display:none">${_PODCAST_SVG}</div>`
     : `<div class="episode-art-placeholder">${_PODCAST_SVG}</div>`;
-  const artArea = isDownloaded
+  const artArea = isDownloaded && P.can_edit_metadata
     ? `<div class="episode-art" title="Upload cover art" style="cursor:pointer" data-action="upload-ep-image" data-ep-id="${ep.id}">${artContent}</div>`
     : `<div class="episode-art">${artContent}</div>`;
 
-  // Build action buttons - delete/download depends on status
+  // Build action buttons - delete/download depends on status (and on what
+  // this account may do with the podcast)
   let statusActionBtn = "";
-  if ((ep.status === "pending" || ep.status === "failed") && ep.enclosure_url) {
+  if ((ep.status === "pending" || ep.status === "failed") && ep.has_enclosure && P.can_download) {
     statusActionBtn = `<button class="btn btn-ghost btn-sm btn-icon" title="Download"
                                data-action="queue-episode" data-ep-id="${ep.id}">
       ${svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>')}
     </button>`;
-  } else if (isDownloaded && !ep.file_missing) {
+  } else if (isDownloaded && !ep.file_missing && P.can_manage_files) {
     statusActionBtn = `
     <button class="btn btn-ghost btn-sm btn-icon" title="Delete file"
             data-action="delete-episode-file" data-ep-id="${ep.id}">
       ${svg('<path d="M3 6h18"/><path d="M8 4h8"/><path d="M5 6l1.5 15h11L19 6"/><path d="M10 10v8"/><path d="M14 10v8"/>')}
     </button>`;
-  } else if (isDownloaded && ep.file_missing) {
+  } else if (isDownloaded && ep.file_missing && P.can_manage_files) {
     statusActionBtn = `<button class="btn btn-ghost btn-sm btn-icon" title="Delete record"
                                data-action="delete-episode-file" data-ep-id="${ep.id}">
       ${svg('<path d="M3 6h18"/><path d="M8 4h8"/><path d="M5 6l1.5 15h11L19 6"/><path d="M10 10v8"/><path d="M14 10v8"/>')}
     </button>`;
-  } else if (ep.status === "queued" || ep.status === "downloading") {
+  } else if ((ep.status === "queued" || ep.status === "downloading") && P.can_download) {
     statusActionBtn = `<button class="btn btn-ghost btn-sm btn-icon" title="Cancel download"
                                data-action="cancel-episode" data-ep-id="${ep.id}">
       ${svg('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')}
@@ -2082,18 +2186,18 @@ function episodeRow(ep, feed, { draggable: isDraggable = false, hideSeqNumber = 
         ${svg('<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>', 'width="14" height="14"')}
         Save to device
       </a>
-      ${!hideSeqNumber ? `<button data-action="ep-more-close-seq" data-ep-id="${ep.id}" data-seq="${ep.seq_number ?? ""}" data-locked="${ep.seq_number_locked}">
+      ${!hideSeqNumber && P.can_edit_metadata ? `<button data-action="ep-more-close-seq" data-ep-id="${ep.id}" data-seq="${ep.seq_number ?? ""}" data-locked="${ep.seq_number_locked}">
         ${svg('<line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/>', 'width="14" height="14"')}
         Set episode number
       </button>` : ""}
-      <button data-action="ep-more-close-tags" data-ep-id="${ep.id}" data-tags="${escHTML(JSON.stringify(ep.custom_id3_tags || null))}">
+      ${P.can_edit_metadata ? `<button data-action="ep-more-close-tags" data-ep-id="${ep.id}" data-tags="${escHTML(JSON.stringify(ep.custom_id3_tags || null))}">
         ${svg('<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>', 'width="14" height="14"')}
         Edit ID3 tags
-      </button>` : ""}
-      <button data-action="ep-more-close-hide" data-ep-id="${ep.id}">
+      </button>` : ""}` : ""}
+      ${P.can_edit_metadata ? `<button data-action="ep-more-close-hide" data-ep-id="${ep.id}">
         ${svg('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>', 'width="14" height="14"')}
         Hide episode
-      </button>
+      </button>` : ""}
     </div>
   </div>`;
 
@@ -2128,12 +2232,12 @@ function episodeRow(ep, feed, { draggable: isDraggable = false, hideSeqNumber = 
       <div class="episode-meta">
         ${seqBadge}
         <span>${fmt(ep.published_at, ep.date_is_approximate)}</span>
-        ${ep.duration ? `<span><span class="meta-label">Runtime</span> ${ep.duration}</span>` : ""}
+        ${ep.duration ? `<span><span class="meta-label">Runtime</span> ${escHTML(ep.duration)}</span>` : ""}
         ${ep.file_size ? `<span><span class="meta-label">Size</span> ${fmtBytes(ep.file_size)}</span>` : ""}
         ${statusBadge(ep.status)}
         ${ep.imported ? `<span class="badge badge-imported" title="Imported from local file">Imported</span>` : ""}
         ${ep.file_missing ? `<span class="badge badge-error" title="File was deleted from disk">File missing</span>` : ""}
-        ${!ep.enclosure_url && !isDownloaded ? `<span class="badge badge-default" title="No download URL available for this episode">No URL</span>` : ""}
+        ${!ep.has_enclosure && !isDownloaded ? `<span class="badge badge-default" title="No download URL available for this episode">No URL</span>` : ""}
         ${ep.error_message ? `<span style="color:var(--error)" title="${escHTML(ep.error_message)}">⚠ ${escHTML(ep.error_message.slice(0,60))}</span>` : ""}
       </div>
       ${progressHTML}
@@ -2274,7 +2378,7 @@ window.showSetEpisodeImageModal = function (epId, current) {
     `<div class="form-group">
       <label class="form-label">Image URL</label>
       <div style="display:flex;gap:10px;align-items:flex-start">
-        <img id="ep-art-modal-preview" src="${current}"
+        <img id="ep-art-modal-preview" src="${escHTML(current)}"
              style="width:64px;height:64px;border-radius:8px;object-fit:cover;flex-shrink:0;${current ? "" : "display:none"}"
              />
         <div style="flex:1">
@@ -2356,7 +2460,7 @@ window.queueEpisode = async function (id) {
     // Decrement cached available counts so the button reflects this episode
     // leaving the downloadable pool, then start the poll for progress tracking.
     const feed = window._epState?.feed;
-    if (feed && ep.enclosure_url) {
+    if (feed && ep.has_enclosure) {
       feed.available_count = Math.max(0, (feed.available_count || 0) - 1);
       if (!ep.played && !(ep.play_position_seconds > 0)) {
         feed.unplayed_available_count = Math.max(0, (feed.unplayed_available_count || 0) - 1);
@@ -2374,7 +2478,7 @@ window.cancelEpisode = async function (id) {
     Toast.info("Download cancelled");
     // Increment cached counts to put this episode back in the downloadable pool.
     const feed = window._epState?.feed;
-    if (feed && ep.enclosure_url) {
+    if (feed && ep.has_enclosure) {
       feed.available_count = (feed.available_count || 0) + 1;
       if (!ep.played && !(ep.play_position_seconds > 0)) {
         feed.unplayed_available_count = (feed.unplayed_available_count || 0) + 1;
@@ -2398,7 +2502,7 @@ window.deleteEpisodeFile = async function (id) {
     Toast.success("File deleted");
     // Episode is now pending — add it back to the downloadable pool.
     const feed = window._epState?.feed;
-    if (feed && ep.enclosure_url) {
+    if (feed && ep.has_enclosure) {
       feed.available_count = (feed.available_count || 0) + 1;
       if (!ep.played && !(ep.play_position_seconds > 0)) {
         feed.unplayed_available_count = (feed.unplayed_available_count || 0) + 1;
@@ -2662,9 +2766,9 @@ function _xmlShowCollisionModal(feedId, preview, _resultEl, _uploadBtn) {
 // ── XML diff helpers ──────────────────────────────────────────────────────────
 
 function _xmlStripHtml(html) {
-  const tmp = document.createElement("div");
-  tmp.innerHTML = html;
-  return (tmp.textContent || tmp.innerText || "").replace(/\s+/g, " ").trim();
+  // An inert document: nothing in it loads or runs, unlike a div's innerHTML.
+  const text = new DOMParser().parseFromString(String(html ?? ""), "text/html").body.textContent || "";
+  return text.replace(/\s+/g, " ").trim();
 }
 
 function _xmlLimitWords(text, max) {
@@ -3228,14 +3332,14 @@ function showImportFilesModal(feedId, feed) {
         ? `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--warning);flex-shrink:0" title="Matched to existing episode"></span>`
         : `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--primary);flex-shrink:0" title="New episode"></span>`;
       const infoParts = [];
-      if (f.date) infoParts.push(f.date + (f.date_is_approximate ? " ~" : "") + _srcTag(src.date));
-      if (f.episode_number != null) infoParts.push(`ep. ${f.episode_number}` + _srcTag(src.episode_number));
-      if (f.season_number != null) infoParts.push(`S${f.season_number}` + _srcTag(src.season_number));
-      if (f.duration) infoParts.push(f.duration);
+      if (f.date) infoParts.push(escHTML(f.date) + (f.date_is_approximate ? " ~" : "") + _srcTag(src.date));
+      if (f.episode_number != null) infoParts.push(`ep. ${escHTML(f.episode_number)}` + _srcTag(src.episode_number));
+      if (f.season_number != null) infoParts.push(`S${escHTML(f.season_number)}` + _srcTag(src.season_number));
+      if (f.duration) infoParts.push(escHTML(f.duration));
       const infoLine = infoParts.join(" \u00B7 ");
       const titleSrc = _srcTag(src.title);
 
-      return `<tr id="import-row-${i}" data-path="${f.path.replace(/"/g, "&quot;")}"
+      return `<tr id="import-row-${i}" data-path="${escHTML(f.path)}"
         data-conf="${conf ?? -1}" data-has-match="${isMatched ? 1 : 0}">
         <td style="padding:7px 10px;font-size:12px;max-width:220px">
           <div style="display:flex;align-items:flex-start;gap:7px">
@@ -3254,7 +3358,7 @@ function showImportFilesModal(feedId, feed) {
             <option value="">\u2014 Create new episode \u2014</option>
             ${allEpisodes.map(ep => {
               const label = ep.title ? `#${ep.seq_number || "?"} \u2014 ${ep.title.substring(0, 55)}` : `Episode ${ep.id}`;
-              return `<option value="${ep.id}" ${ep.id == matchId ? "selected" : ""}>${label}</option>`;
+              return `<option value="${ep.id}" ${ep.id == matchId ? "selected" : ""}>${escHTML(label)}</option>`;
             }).join("")}
           </select>
           ${isMatched ? `<div class="import-conf-cell" style="margin-top:4px">${_confBadge(conf)}</div>` : ""}
@@ -3280,8 +3384,8 @@ function showImportFilesModal(feedId, feed) {
           ${regFiles.map(f => `
             <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border);font-size:12px;color:var(--text-3)">
               <span style="color:var(--success)">\u2713</span>
-              <span style="word-break:break-all">${f.filename}</span>
-              ${f.match?.episode_title ? `<span style="margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:200px;flex-shrink:0" title="${f.match.episode_title.replace(/"/g, "&quot;")}">\u2192 ${f.match.episode_title}</span>` : ""}
+              <span style="word-break:break-all">${escHTML(f.filename)}</span>
+              ${f.match?.episode_title ? `<span style="margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:200px;flex-shrink:0" title="${escHTML(f.match.episode_title)}">\u2192 ${escHTML(f.match.episode_title)}</span>` : ""}
             </div>`).join("")}
         </div>
       </details>` : "";
@@ -3514,7 +3618,7 @@ function showDeleteFeedModal(feed) {
   Modal.open(
     "Delete Feed",
     `<p style="color:var(--text-2);margin-bottom:16px">
-      Are you sure you want to delete <strong>${feed.title || feed.url}</strong>?
+      Are you sure you want to delete <strong>${escHTML(feed.title || feed.url)}</strong>?
       All episode records will be removed from the database.
     </p>
     <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text-2)">
@@ -3547,4 +3651,131 @@ function showDeleteFeedModal(feed) {
       });
     }
   );
+}
+
+
+// "Remove from my library": the podcast someone shared stays theirs; only this
+// account's view of it, playlist entries and listening progress go.
+function showLeaveFeedModal(feed) {
+  Modal.open(
+    "Remove from your library?",
+    `<p style="color:var(--text-2);margin-bottom:20px">
+      <strong>${escHTML(feed.title || feed.url)}</strong> stays in ${escHTML(feed.owner_username || "its owner")}'s library.
+      It disappears from yours, along with your playlist entries and listening progress for it.
+      They can share it with you again later.
+    </p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="modal-close">Cancel</button>
+      <button class="btn btn-danger" id="btn-confirm-leave">Remove</button>
+    </div>`,
+    (body) => {
+      body.querySelector("#btn-confirm-leave").addEventListener("click", async () => {
+        Modal.close();
+        window._deletingFeedIds = window._deletingFeedIds || new Set();
+        window._deletingFeedIds.add(feed.id);
+        Router.navigate("/feeds");
+        try {
+          await API.deleteFeed(feed.id, false);
+          Toast.success("Removed from your library");
+        } catch (e) {
+          Toast.error(e.message);
+        } finally {
+          window._deletingFeedIds.delete(feed.id);
+          if (typeof _refreshFeedsGrid === "function") await _refreshFeedsGrid();
+        }
+      });
+    }
+  );
+}
+
+// The owner's Sharing panel: one row per person, a checkbox per flag, and a
+// picker of accounts not yet on the list.
+function _wireSharing(feedId, feed) {
+  const host = document.getElementById("share-table-host");
+  const select = document.getElementById("share-user-select");
+  const addBtn = document.getElementById("btn-share-add");
+  const hint = document.getElementById("share-add-hint");
+  if (!host || !select) return;
+  let shares = feed.shared_with || [];
+  let directory = [];
+
+  const paint = () => {
+    document.getElementById("share-count").textContent = shares.length;
+    host.innerHTML = shares.length ? `<table class="id3-table"><thead><tr>
+        <th>Person</th>${_SHARE_FLAGS.map(([, label, tip]) => `<th title="${escHTML(tip)}" style="text-align:center">${label}</th>`).join("")}<th></th>
+      </tr></thead><tbody>
+      ${shares.map((sh) => `<tr data-user-id="${sh.user_id}">
+        <td><strong>${escHTML(sh.username)}</strong><br><span style="color:var(--text-3);font-size:11px">since ${fmt(sh.created_at)}</span></td>
+        ${_SHARE_FLAGS.map(([flag, , tip]) => `<td style="text-align:center"><input type="checkbox" data-flag="${flag}" title="${escHTML(tip)}" ${sh[flag] ? "checked" : ""} /></td>`).join("")}
+        <td style="text-align:right"><button class="btn btn-ghost btn-sm" style="color:var(--error)" data-remove="${sh.user_id}" data-name="${escHTML(sh.username)}">Remove</button></td>
+      </tr>`).join("")}
+      </tbody></table>` : `<div class="form-hint">Not shared with anyone.</div>`;
+    const taken = new Set(shares.map((sh) => sh.user_id));
+    const candidates = directory.filter((u) => !taken.has(u.id));
+    select.innerHTML = candidates.map((u) => `<option value="${u.id}">${escHTML(u.username)}</option>`).join("");
+    const none = candidates.length === 0;
+    select.style.display = none ? "none" : "";
+    addBtn.style.display = none ? "none" : "";
+    hint.textContent = none
+      ? (directory.length ? "Shared with everyone." : "No other accounts yet. Admins add people on the Users page.")
+      : "";
+  };
+
+  host.addEventListener("change", async (e) => {
+    const cb = e.target.closest("input[data-flag]");
+    if (!cb) return;
+    const row = cb.closest("tr");
+    const userId = Number(row.dataset.userId);
+    const inputs = row.querySelectorAll("input[data-flag]");
+    const perms = {};
+    inputs.forEach((c) => { perms[c.dataset.flag] = c.checked; });
+    // One request at a time per row, and the row is repainted from what the
+    // server actually stored, so a quick second tick cannot leave the two
+    // disagreeing.
+    inputs.forEach((c) => { c.disabled = true; });
+    try {
+      const updated = await API.setFeedShare(feedId, userId, perms);
+      shares = shares.map((sh) => (sh.user_id === userId ? updated : sh));
+      Toast.success(`Updated what ${updated.username} can do`);
+    } catch (err) {
+      Toast.error(err.message);
+    } finally {
+      paint();
+    }
+  });
+  host.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-remove]");
+    if (!btn) return;
+    const userId = Number(btn.dataset.remove);
+    Modal.open("Stop sharing?", `
+      <p style="color:var(--text-2);margin-bottom:20px">
+        <strong>${escHTML(btn.dataset.name)}</strong> loses access to this podcast, along with their
+        playlist entries and listening progress for it. Your files are not touched.
+      </p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" data-action="modal-close">Cancel</button>
+        <button class="btn btn-danger" id="btn-confirm-unshare">Stop sharing</button>
+      </div>`, (body) => {
+      body.querySelector("#btn-confirm-unshare").addEventListener("click", async () => {
+        Modal.close();
+        try {
+          await API.removeFeedShare(feedId, userId);
+          shares = shares.filter((sh) => sh.user_id !== userId);
+          paint();
+        } catch (err) { Toast.error(err.message); }
+      });
+    });
+  });
+  addBtn.addEventListener("click", async () => {
+    const userId = Number(select.value);
+    if (!userId) return;
+    try {
+      const created = await API.setFeedShare(feedId, userId, {});
+      shares = [...shares, created].sort((x, y) => x.username.localeCompare(y.username));
+      paint();
+      Toast.success(`Shared with ${created.username} — they can listen`);
+    } catch (err) { Toast.error(err.message); }
+  });
+
+  API.getUsersDirectory().then((d) => { directory = d; paint(); }).catch(() => paint());
 }

@@ -39,17 +39,28 @@ def _has_content(folder: str) -> bool:
 def scan_orphan_folders(db) -> int:
     """Create feed entries for downloads subfolders that have no matching feed.
 
-    Returns the number of new feeds created.
+    The download root is the root admin's library (its users/ entry is the
+    other accounts' sandboxes and is skipped); each account's own root is then
+    scanned for that account. Returns the number of new feeds created.
     """
-    from app.models import Feed, GlobalSettings
-    from app.downloader import get_podcast_folder
+    from app.models import GlobalSettings, User
+    from app.paths import USERS_DIRNAME, user_root
 
     gs = db.query(GlobalSettings).first()
-    base_dir = (gs.download_path if gs else None) or "/downloads"
+    created = 0
+    for user in db.query(User).order_by(User.id).all():
+        base_dir = user_root(user, gs)
+        if not os.path.isdir(base_dir):
+            if not user.storage_root:
+                log.info("Startup scan: base dir %s not found, skipping", base_dir)
+            continue
+        created += _scan_root(db, base_dir, user, skip={USERS_DIRNAME} if not user.storage_root else set())
+    return created
 
-    if not os.path.isdir(base_dir):
-        log.info("Startup scan: base dir %s not found, skipping", base_dir)
-        return 0
+
+def _scan_root(db, base_dir: str, owner, skip: set[str]) -> int:
+    from app.models import Feed
+    from app.downloader import get_podcast_folder
 
     # Collect all known podcast folders
     known_folders: set[str] = set()
@@ -62,7 +73,7 @@ def scan_orphan_folders(db) -> int:
     created = 0
 
     for entry in sorted(os.scandir(base_dir), key=lambda e: e.name):
-        if not entry.is_dir():
+        if not entry.is_dir() or entry.name.lower() in skip:
             continue
         folder = os.path.normpath(entry.path)
         if folder in known_folders:
@@ -74,18 +85,20 @@ def scan_orphan_folders(db) -> int:
         feed_url = meta.get("feed_url") if meta else None
         title = (meta.get("title") if meta else None) or entry.name
 
-        # Skip if a feed with this URL already exists under a different folder name
-        if feed_url and db.query(Feed).filter(Feed.url == feed_url).first():
+        # Skip if this account already follows that URL under a different folder name
+        if feed_url and db.query(Feed).filter(Feed.url == feed_url, Feed.owner_id == owner.id).first():
             continue
 
         from app.models import Feed as FeedModel
         if feed_url:
             new_feed = FeedModel(
+                owner_id=owner.id,
                 url=feed_url, title=title, active=True,
                 initial_sync_complete=False,
             )
         else:
             new_feed = FeedModel(
+                owner_id=owner.id,
                 url=f"manual:{uuid.uuid4().hex[:16]}",
                 title=title, active=False,
                 initial_sync_complete=True,
@@ -119,8 +132,6 @@ def scan_orphan_folders(db) -> int:
             # then import audio files to match against those episodes.
             _queue_local_xml_then_import(new_feed.id, local_xml, folder)
 
-    if created:
-        log.info("Startup scan: created %d new feed(s) from existing folders", created)
     return created
 
 

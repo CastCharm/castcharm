@@ -223,7 +223,30 @@ const API = {
   disableAuth: (username, password) =>
     API.post("/api/auth/disable", { username, password }),
   completeSetup: (body) => API.post("/api/setup/complete", body),
-  browseDirs: (path) => API.get(`/api/system/browse-dirs?path=${encodeURIComponent(path)}`),
+  browseDirs: (path) => API.get(path ? `/api/system/browse-dirs?path=${encodeURIComponent(path)}` : "/api/system/browse-dirs"),
+
+  // ── Users (admin) ────────────────────────────────────────────
+  getUsers:           ()            => API.get("/api/users"),
+  getUsersDirectory:  ()            => API.get("/api/users/directory"),
+  createUser:         (body)        => API.post("/api/users", body),
+  getUser:            (id)          => API.get(`/api/users/${id}`),
+  updateUser:         (id, patch)   => API.request("PATCH", `/api/users/${id}`, patch),
+  resetUserPassword:  (id, password, revoke_api_keys = true) =>
+    API.post(`/api/users/${id}/reset-password`, { password: password || null, revoke_api_keys }),
+  deleteUser:         (id, deleteFiles = false) => API.delete(`/api/users/${id}?delete_files=${deleteFiles ? "true" : "false"}`),
+  getUserSessions:    (id)          => API.get(`/api/users/${id}/sessions`),
+  revokeUserSession:  (id, sid)     => API.delete(`/api/users/${id}/sessions/${sid}`),
+  revokeUserSessions: (id)          => API.delete(`/api/users/${id}/sessions`),
+  getUserApiKeys:     (id)          => API.get(`/api/users/${id}/api-keys`),
+  createUserApiKey:   (id, name)    => API.post(`/api/users/${id}/api-keys`, { name }),
+  revokeUserApiKey:   (id, kid)     => API.delete(`/api/users/${id}/api-keys/${kid}`),
+  getUserStats:       (id)          => API.get(`/api/users/${id}/stats`),
+  getUserFeedStats:   (id, feedId)  => API.get(`/api/users/${id}/stats/feeds/${feedId}`),
+
+  // ── Sharing ──────────────────────────────────────────────────
+  getFeedShares:   (id)                 => API.get(`/api/feeds/${id}/shares`),
+  setFeedShare:    (id, userId, perms)  => API.put(`/api/feeds/${id}/shares/${userId}`, perms),
+  removeFeedShare: (id, userId)         => API.delete(`/api/feeds/${id}/shares/${userId}`),
 
   // ── Status ───────────────────────────────────────────────────
   getStatus: () => API.get("/api/status"),

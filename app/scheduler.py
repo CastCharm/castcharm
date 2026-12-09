@@ -6,6 +6,7 @@ from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
+from app.paths import open_for_writing
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ def _job_id(feed_id: int) -> str:
 def _refresh_feed_job(feed_id: int):
     """Called by APScheduler — must not block."""
     from app.database import SessionLocal
-    from app.models import Feed, Episode, GlobalSettings
+    from app.models import Feed
     from app.rss_parser import sync_feed_episodes
 
     db = SessionLocal()
@@ -296,42 +297,49 @@ def schedule_xml_regen():
 # ---------------------------------------------------------------------------
 
 def _export_opml_to_disk():
-    """Write castcharm-export.opml to the root download folder."""
+    """Write castcharm-export.opml into each account's library root (the
+    download root for the admin, users/<name>/ for everyone else), listing the
+    podcasts that account owns."""
     from app.database import SessionLocal
-    from app.models import Feed, GlobalSettings
+    from app.models import Feed, GlobalSettings, User
+    from app.paths import user_root
     from app.activity import mark_opml_start, mark_opml_done
 
     mark_opml_start()
     db = SessionLocal()
     try:
         gs = db.query(GlobalSettings).first()
-        download_path = (gs.download_path if gs else None) or "/downloads"
+        for user in db.query(User).order_by(User.id).all():
+            feeds = db.query(Feed).filter(
+                Feed.owner_id == user.id, Feed.primary_feed_id.is_(None), Feed.active.is_(True)
+            ).order_by(Feed.title).all()
+            if not feeds:
+                continue
+            lines = [
+                '<?xml version="1.0" encoding="UTF-8"?>',
+                '<opml version="2.0">',
+                '  <head>',
+                '    <title>CastCharm Export</title>',
+                '  </head>',
+                '  <body>',
+            ]
+            for f in feeds:
+                title = (f.title or f.url).replace('"', "&quot;")
+                url = f.url.replace('"', "&quot;")
+                lines.append(
+                    f'    <outline type="rss" text="{title}" title="{title}" xmlUrl="{url}"/>'
+                )
+            lines += ['  </body>', '</opml>']
 
-        feeds = db.query(Feed).filter(
-            Feed.primary_feed_id.is_(None), Feed.active.is_(True)
-        ).order_by(Feed.title).all()
-
-        lines = [
-            '<?xml version="1.0" encoding="UTF-8"?>',
-            '<opml version="2.0">',
-            '  <head>',
-            '    <title>CastCharm Export</title>',
-            '  </head>',
-            '  <body>',
-        ]
-        for f in feeds:
-            title = (f.title or f.url).replace('"', "&quot;")
-            url = f.url.replace('"', "&quot;")
-            lines.append(
-                f'    <outline type="rss" text="{title}" title="{title}" xmlUrl="{url}"/>'
-            )
-        lines += ['  </body>', '</opml>']
-
-        os.makedirs(download_path, exist_ok=True)
-        opml_path = os.path.join(download_path, "castcharm-export.opml")
-        with open(opml_path, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines))
-        log.info("Scheduled OPML export written to %s (%d feeds)", opml_path, len(feeds))
+            download_path = user_root(user, gs)
+            try:
+                os.makedirs(download_path, exist_ok=True)
+                opml_path = os.path.join(download_path, "castcharm-export.opml")
+                with open_for_writing(opml_path, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines))
+                log.info("Scheduled OPML export written to %s (%d feeds)", opml_path, len(feeds))
+            except OSError as exc:
+                log.warning("Scheduled OPML export for '%s' failed: %s", user.username, exc)
     finally:
         db.close()
         mark_opml_done()
@@ -383,11 +391,20 @@ def schedule_autoclean():
         _scheduler.remove_job("scheduled_autoclean")
 
     gs = _read_settings()
-    if not gs or not gs.autoclean_enabled:
-        return  # autoclean disabled
-    mode = gs.autoclean_mode or "unplayed"
-    if mode != "unplayed" and not gs.keep_latest:
-        return  # "recent" mode requires a keep_latest count
+    if not gs:
+        return
+    # Auto-cleanup is switched on per account (each owner's own policy), at the
+    # one instance-wide time. The job is scheduled whenever any account has it
+    # on; the job itself decides per owner.
+    from app.database import SessionLocal
+    from app.models import UserSettings
+    db = SessionLocal()
+    try:
+        any_on = db.query(UserSettings.user_id).filter(UserSettings.autoclean_enabled.is_(True)).first()
+    finally:
+        db.close()
+    if not any_on:
+        return  # autoclean disabled for everyone
 
     hour, minute = _parse_time(gs.autoclean_time or "02:00")
     tz = gs.timezone or "UTC"

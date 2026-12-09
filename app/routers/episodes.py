@@ -2,17 +2,23 @@ import logging
 import os
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from app.downloader import enqueue_download
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
-from app.models import Episode, Feed
+from app.models import Episode, EpisodeUserState, Feed, User
 from app.limits import MAX_BULK_IDS, MAX_PAGE_SIZE, MAX_SEARCH_LEN
 from app.utils import get_group_feed_ids
 from app.schemas import EpisodeOut
+from app.users import user_settings_for, CurrentUser
+from app.access import accessible_feed_ids, episode_access, episodes_access, feed_access, permissions_by_feed
+from app.paths import open_for_writing
+from app.user_state import (
+    apply_state, get_state, join_state, load_states, set_played, set_progress, user_state,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/episodes", tags=["episodes"])
@@ -128,8 +134,11 @@ def recalc_seq_numbers(primary_feed_id: int, db: Session) -> None:
     db.flush()
 
 
-def _ep_out(ep: Episode) -> EpisodeOut:
+def _ep_out(ep: Episode, state: EpisodeUserState | None = None) -> EpisodeOut:
+    """Serialise an episode for the caller. *state* is the caller's own
+    listening row (or None = never played); the shared row carries none."""
     out = EpisodeOut.model_validate(ep)
+    apply_state(out, state)
     if ep.feed:
         out.feed_title = ep.feed.title
         out.feed_play_order = ep.feed.play_order or "newest"
@@ -161,40 +170,83 @@ def _ep_out(ep: Episode) -> EpisodeOut:
     return out
 
 
-def _assert_file_in_base(file_path: str, db: Session) -> None:
-    """Raise 403 if file_path escapes the configured download base directory.
+def episode_outs(episodes: list[Episode], db: Session, user: User,
+                 states: dict | None = None) -> list[EpisodeOut]:
+    """*episodes* as *user* sees them: their own listening state, what they
+    may do with each, and nothing a sharee must not see. Pass *states*
+    (episode id -> row) when they were loaded already."""
+    from app.access import redact_for_sharee
+    if states is None:
+        states = load_states(db, user.id, [e.id for e in episodes])
+    perms = permissions_by_feed(db, user, [e.feed_id for e in episodes])
+    outs = []
+    for ep in episodes:
+        o = _ep_out(ep, states.get(ep.id))
+        o.permissions = perms.get(ep.feed_id, {})
+        outs.append(redact_for_sharee(o, o.permissions))
+    return outs
 
-    Defense-in-depth: even if a stale DB row somehow contains a path outside
-    the managed folder, we refuse to serve it.
-    """
-    from app.models import GlobalSettings
-    gs = db.query(GlobalSettings).first()
-    base = os.path.realpath((gs.download_path if gs else None) or "/downloads")
-    real = os.path.realpath(file_path)
-    if not (real == base or real.startswith(base + os.sep)):
-        raise HTTPException(status_code=403, detail="File is outside the managed download directory")
+
+def _out_for(ep: Episode, db: Session, user: User, state=False) -> EpisodeOut:
+    """One episode; *state* when the caller already has the listener's row."""
+    return episode_outs([ep], db, user, None if state is False else {ep.id: state})[0]
+
+
+def _unlink_owned_file(ep: Episode, db: Session) -> None:
+    """Remove an episode's file and sidecars — but only when the path is the
+    podcast owner's to remove. A row pointing elsewhere (another account's
+    folder, an in-place import source) is reset without touching the disk."""
+    from app.paths import file_belongs_to
+    if not ep.file_path:
+        return
+    if not file_belongs_to(ep.file_path, ep.feed, db):
+        log.warning("Not deleting %s for episode %d: outside the owner's folder", ep.file_path, ep.id)
+        return
+    if os.path.exists(ep.file_path):
+        os.remove(ep.file_path)
+    base = os.path.splitext(ep.file_path)[0]
+    for sidecar in (ep.file_path + ".xml", base + ".jpg", base + ".png", base + ".webp"):
+        if os.path.exists(sidecar):
+            os.remove(sidecar)
+
+
+def _assert_file_in_base(file_path: str, ep: Episode, db: Session) -> str:
+    """Raise 403 if file_path escapes the feed OWNER's sandbox (symlinks
+    resolved). Defense-in-depth: even if a stale DB row somehow contains a
+    path outside the managed folder, we refuse to serve it. Returns the real path."""
+    from app.paths import assert_within_owner_root
+    return assert_within_owner_root(file_path, ep.feed, db)
+
+
+# A downloaded file holds whatever bytes the feed's server sent, and its
+# declared type comes from the RSS. Served from this origin as text/html or
+# JavaScript it would run as CastCharm, with the viewer's session. So only
+# audio and video types are passed through, and the page is sandboxed anyway.
+_FILE_CSP = "sandbox; default-src 'none'; media-src 'self'"
+
+
+def _playable_type(declared: Optional[str]) -> str:
+    kind = (declared or "").split(";")[0].strip().lower()
+    return kind if kind.split("/")[0] in ("audio", "video") and "/" in kind else "audio/mpeg"
 
 
 @router.get("/{episode_id}/file")
-def serve_episode_file(episode_id: int, db: Session = Depends(get_db)):
-    """Stream the downloaded audio file as a browser attachment download."""
+def serve_episode_file(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    """The downloaded file, as a browser download."""
     from fastapi.responses import FileResponse
-    ep = db.query(Episode).filter(Episode.id == episode_id).first()
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+    ep, _ = episode_access(db, user, episode_id)
     if not ep.file_path or not os.path.exists(ep.file_path):
         raise HTTPException(status_code=404, detail="File not found on disk")
-    _assert_file_in_base(ep.file_path, db)
-    filename = os.path.basename(ep.file_path)
     return FileResponse(
-        path=ep.file_path,
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        path=_assert_file_in_base(ep.file_path, ep, db),
+        filename=os.path.basename(ep.file_path),
+        media_type="application/octet-stream",
+        headers={"Content-Security-Policy": _FILE_CSP},
     )
 
 
 @router.get("/{episode_id}/stream")
-def stream_episode(episode_id: int, db: Session = Depends(get_db)):
+def stream_episode(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Stream the audio file inline (supports HTTP range requests for seeking).
 
     If the episode is downloaded, serves the local file directly.
@@ -202,37 +254,36 @@ def stream_episode(episode_id: int, db: Session = Depends(get_db)):
     stream from the source without a round-trip through the server.
     """
     from fastapi.responses import FileResponse, RedirectResponse
-    ep = db.query(Episode).filter(Episode.id == episode_id).first()
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+    ep, access = episode_access(db, user, episode_id)
     if ep.file_path and os.path.exists(ep.file_path):
-        _assert_file_in_base(ep.file_path, db)
-        mime = ep.enclosure_type or "audio/mpeg"
         return FileResponse(
-            path=ep.file_path,
-            media_type=mime,
-            headers={"Content-Disposition": "inline"},
+            path=_assert_file_in_base(ep.file_path, ep, db),
+            media_type=_playable_type(ep.enclosure_type),
+            headers={"Content-Disposition": "inline", "Content-Security-Policy": _FILE_CSP},
         )
-    if ep.enclosure_url:
+    if ep.enclosure_url and access.is_owner:
+        # The redirect hands the client the enclosure URL, which for a paid
+        # feed is a secret: only the owner gets it.
         return RedirectResponse(url=ep.enclosure_url, status_code=302)
     raise HTTPException(status_code=404, detail="No local file and no enclosure URL for this episode")
 
 
 @router.get("/{episode_id}/cover.jpg")
-def get_episode_cover(episode_id: int, db: Session = Depends(get_db)):
+def get_episode_cover(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Serve the local art sidecar for an episode."""
     from fastapi.responses import FileResponse
-    ep = db.query(Episode).filter(Episode.id == episode_id).first()
-    if not ep or not ep.file_path:
+    ep, _ = episode_access(db, user, episode_id)
+    if not ep.file_path:
         raise HTTPException(status_code=404, detail="No local art found")
     art_path = os.path.splitext(ep.file_path)[0] + ".jpg"
     if os.path.exists(art_path):
-        return FileResponse(art_path, media_type="image/jpeg")
+        return FileResponse(_assert_file_in_base(art_path, ep, db), media_type="image/jpeg")
     raise HTTPException(status_code=404, detail="No local art found")
 
 
 @router.get("", response_model=list[EpisodeOut])
 def list_episodes(
+    user: CurrentUser,
     status: str | None = None,
     feed_id: int | None = None,
     include_hidden: bool = False,
@@ -261,7 +312,10 @@ def list_episodes(
     if status:
         q = q.filter(Episode.status == status)
     if feed_id:
+        feed_access(db, user, feed_id)          # 404 when not visible
         q = q.filter(Episode.feed_id == feed_id)
+    else:
+        q = q.filter(Episode.feed_id.in_(accessible_feed_ids(db, user)))
     if not include_hidden:
         q = q.filter(Episode.hidden.is_(False))
     if search:
@@ -272,7 +326,8 @@ def list_episodes(
     if published_since is not None:
         q = q.filter(Episode.published_at >= published_since)
     if played is not None:
-        q = q.filter(Episode.played.is_(played))
+        us = user_state(user.id)
+        q = join_state(q, us).filter(us.is_played if played else us.unplayed)
     if sort == "published_asc":
         episodes = q.order_by(*episode_order_key()).offset(offset).limit(limit).all()
     elif sort == "download_date":
@@ -281,12 +336,13 @@ def list_episodes(
         episodes = q.order_by(Episode.queued_at.asc().nullslast(), Episode.id.asc()).offset(offset).limit(limit).all()
     else:
         episodes = q.order_by(Episode.published_at.desc()).offset(offset).limit(limit).all()
-    return [_ep_out(ep) for ep in episodes]
+    return episode_outs(episodes, db, user)
 
 
 @router.post("/cancel-queued")
-def cancel_queued(db: Session = Depends(get_db)):
-    episodes = db.query(Episode).filter(Episode.status == "queued").all()
+def cancel_queued(user: CurrentUser, db: Session = Depends(get_db)):
+    episodes = db.query(Episode).filter(
+        Episode.status == "queued", Episode.feed_id.in_(accessible_feed_ids(db, user, perm="can_download"))).all()
     for ep in episodes:
         ep.status = "pending"
     db.commit()
@@ -295,14 +351,15 @@ def cancel_queued(db: Session = Depends(get_db)):
 
 
 @router.post("/cancel-all")
-def cancel_all(db: Session = Depends(get_db)):
+def cancel_all(user: CurrentUser, db: Session = Depends(get_db)):
     """Cancel all queued and actively downloading episodes."""
     from app.downloader import request_cancel
-    downloading = db.query(Episode).filter(Episode.status == "downloading").all()
+    mine = accessible_feed_ids(db, user, perm="can_download")
+    downloading = db.query(Episode).filter(Episode.status == "downloading", Episode.feed_id.in_(mine)).all()
     for ep in downloading:
         request_cancel(ep.id)
         ep.status = "pending"
-    queued = db.query(Episode).filter(Episode.status == "queued").all()
+    queued = db.query(Episode).filter(Episode.status == "queued", Episode.feed_id.in_(mine)).all()
     for ep in queued:
         request_cancel(ep.id)  # stop any already-spawned background task from starting
         ep.status = "pending"
@@ -313,13 +370,14 @@ def cancel_all(db: Session = Depends(get_db)):
 
 
 @router.post("/download-all")
-def queue_all_downloads(db: Session = Depends(get_db)):
+def queue_all_downloads(user: CurrentUser, db: Session = Depends(get_db)):
     episodes = (
         db.query(Episode)
         .filter(
             Episode.status.in_(["pending", "failed"]),
             Episode.hidden.is_(False),
             Episode.enclosure_url.isnot(None),
+            Episode.feed_id.in_(accessible_feed_ids(db, user, perm="can_download")),
         )
         .order_by(Episode.published_at.desc().nullslast(), Episode.id.desc())
         .all()
@@ -339,15 +397,17 @@ def queue_all_downloads(db: Session = Depends(get_db)):
 
 
 @router.post("/download-unplayed")
-def queue_unplayed_downloads(db: Session = Depends(get_db)):
+def queue_unplayed_downloads(user: CurrentUser, db: Session = Depends(get_db)):
+    us = user_state(user.id)
     episodes = (
-        db.query(Episode)
+        join_state(db.query(Episode), us)
         .filter(
             Episode.status.in_(["pending", "failed"]),
             Episode.hidden.is_(False),
-            Episode.played.is_(False),
             Episode.enclosure_url.isnot(None),
-            (Episode.play_position_seconds == None) | (Episode.play_position_seconds == 0),
+            Episode.feed_id.in_(accessible_feed_ids(db, user, perm="can_download")),
+            us.unplayed,
+            us.not_started,
         )
         .order_by(Episode.published_at.desc().nullslast(), Episode.id.desc())
         .all()
@@ -367,14 +427,19 @@ def queue_unplayed_downloads(db: Session = Depends(get_db)):
 
 
 @router.get("/active-progress")
-def get_active_progress():
-    """Return in-memory download progress for all active downloads.
+def get_active_progress(user: CurrentUser, db: Session = Depends(get_db)):
+    """Return in-memory download progress for the caller's active downloads.
 
     Returns a dict of {episode_id_str: progress_int} so it can be serialised
     as JSON (JSON keys must be strings).  Values are 0-100 integers.
     """
     from app.downloader import get_active_progress as _get_progress
-    return {str(k): v for k, v in _get_progress().items()}
+    progress = _get_progress()
+    if not progress:
+        return {}
+    visible = {e for (e,) in db.query(Episode.id).filter(
+        Episode.id.in_(list(progress)), Episode.feed_id.in_(accessible_feed_ids(db, user))).all()}
+    return {str(k): v for k, v in progress.items() if k in visible}
 
 
 class SuggestionsOut(BaseModel):
@@ -385,14 +450,12 @@ class SuggestionsOut(BaseModel):
 
 
 @router.get("/suggestions", response_model=SuggestionsOut)
-def get_suggestions(db: Session = Depends(get_db)):
+def get_suggestions(user: CurrentUser, db: Session = Depends(get_db)):
     """Return up to 3 diverse downloaded, unplayed episodes per duration category."""
     import random
-    from app.routers.stats import _parse_seconds
-    from app.models import GlobalSettings
+    from app.utils import parse_duration_seconds
 
-    gs = db.query(GlobalSettings).first()
-    if gs and not getattr(gs, "show_suggested_listening", True):
+    if not user_settings_for(user.id, db).show_suggested_listening:
         return SuggestionsOut()
 
     # Only the three columns the bucketing actually needs. This runs on every
@@ -401,20 +464,22 @@ def get_suggestions(db: Session = Depends(get_db)):
     # Materialising full ORM objects here (with the feed eagerly joined, and
     # _ep_out's filesystem stats behind them) meant loading an entire library to
     # keep twelve episodes.
+    us = user_state(user.id)
     candidates = (
-        db.query(Episode.id, Episode.feed_id, Episode.duration)
+        join_state(db.query(Episode.id, Episode.feed_id, Episode.duration), us)
         .filter(
             Episode.status == "downloaded",
-            Episode.played.is_(False),
             Episode.hidden.is_(False),
             Episode.duration.isnot(None),
+            Episode.feed_id.in_(accessible_feed_ids(db, user)),
+            us.unplayed,
         )
         .all()
     )
 
     short, medium, long, extra_long = [], [], [], []
     for ep_id, feed_id, duration in candidates:
-        secs = _parse_seconds(duration)
+        secs = parse_duration_seconds(duration)
         if secs < 60:
             continue
         mins = secs / 60
@@ -456,13 +521,11 @@ def get_suggestions(db: Session = Depends(get_db)):
     chosen_ids = [ep_id for ids in buckets.values() for ep_id in ids]
     by_id = {}
     if chosen_ids:
-        by_id = {
-            ep.id: _ep_out(ep)
-            for ep in db.query(Episode)
-            .options(joinedload(Episode.feed))
-            .filter(Episode.id.in_(chosen_ids))
-            .all()
-        }
+        rows = (db.query(Episode)
+                .options(joinedload(Episode.feed))
+                .filter(Episode.id.in_(chosen_ids))
+                .all())
+        by_id = {o.id: o for o in episode_outs(rows, db, user)}
 
     return SuggestionsOut(
         **{name: [by_id[i] for i in ids if i in by_id] for name, ids in buckets.items()}
@@ -471,49 +534,43 @@ def get_suggestions(db: Session = Depends(get_db)):
 
 @router.get("/continue-listening", response_model=list[EpisodeOut])
 def continue_listening(
+    user: CurrentUser,
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    """Return episodes that have been started but not finished, newest activity first."""
-    episodes = (
-        db.query(Episode)
+    """Return episodes that have been started but not finished, newest activity first.
+
+    Driven from the caller's state rows (ix_eus_user_activity) rather than a
+    scan of episodes: "what have I started" is a question about my activity.
+    """
+    rows = (
+        db.query(Episode, EpisodeUserState)
+        .join(EpisodeUserState, EpisodeUserState.episode_id == Episode.id)
         .options(joinedload(Episode.feed))
         .filter(
+            EpisodeUserState.user_id == user.id,
+            EpisodeUserState.played.is_(False),
+            EpisodeUserState.play_position_seconds > 0,
             Episode.status == "downloaded",
-            Episode.played.is_(False),
-            Episode.play_position_seconds > 0,
             Episode.hidden.is_(False),
+            Episode.feed_id.in_(accessible_feed_ids(db, user)),
         )
-        .order_by(Episode.last_played_at.desc())
+        .order_by(EpisodeUserState.last_played_at.desc())
         .limit(limit)
         .all()
     )
-    return [_ep_out(ep) for ep in episodes]
+    return episode_outs([ep for ep, _ in rows], db, user, {ep.id: st for ep, st in rows})
 
 
 @router.get("/{episode_id}", response_model=EpisodeOut)
-def get_episode(episode_id: int, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
-    return _ep_out(ep)
+def get_episode(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id)
+    return _out_for(ep, db, user)
 
 
 @router.post("/{episode_id}/download", response_model=EpisodeOut)
-def queue_download(episode_id: int, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+def queue_download(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id, perm="can_download")
     if ep.status == "downloaded":
         raise HTTPException(status_code=409, detail="Episode already downloaded")
     if ep.status in ("queued", "downloading"):
@@ -527,19 +584,12 @@ def queue_download(episode_id: int, db: Session = Depends(get_db)):
 
     log.info("Download queued: '%s' (ep %d, feed: %s)", ep.title or "Untitled", episode_id, ep.feed.title if ep.feed else "?")
     enqueue_download(episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.post("/{episode_id}/retry", response_model=EpisodeOut)
-def retry_download(episode_id: int, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+def retry_download(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id, perm="can_download")
     if ep.status not in ("failed", "pending", "skipped"):
         raise HTTPException(status_code=409, detail="Episode cannot be retried in its current state")
 
@@ -552,21 +602,14 @@ def retry_download(episode_id: int, db: Session = Depends(get_db)):
 
     log.info("Download retry queued: '%s' (ep %d)", ep.title or "Untitled", episode_id)
     enqueue_download(episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.post("/{episode_id}/cancel", response_model=EpisodeOut)
-def cancel_episode(episode_id: int, db: Session = Depends(get_db)):
+def cancel_episode(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Cancel a queued or actively downloading episode, returning it to pending."""
     from app.downloader import request_cancel
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+    ep, _ = episode_access(db, user, episode_id, perm="can_download")
     if ep.status not in ("queued", "downloading"):
         raise HTTPException(status_code=409, detail="Episode is not queued or downloading")
     request_cancel(episode_id)  # safe for both queued and downloading
@@ -576,26 +619,13 @@ def cancel_episode(episode_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(ep)
     log.info("Download cancelled: '%s' (ep %d)", ep.title or "Untitled", episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.delete("/{episode_id}/file", response_model=EpisodeOut)
-def delete_file(episode_id: int, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
-    if ep.file_path and os.path.exists(ep.file_path):
-        os.remove(ep.file_path)
-        base = os.path.splitext(ep.file_path)[0]
-        for ext in (".xml", ".jpg", ".png", ".webp"):
-            sidecar = (ep.file_path + ext) if ext == ".xml" else (base + ext)
-            if os.path.exists(sidecar):
-                os.remove(sidecar)
+def delete_file(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id, perm="can_manage_files")
+    _unlink_owned_file(ep, db)
 
     ep.status = "pending"
     ep.file_path = None
@@ -605,7 +635,7 @@ def delete_file(episode_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(ep)
     log.info("File deleted for episode: '%s' (ep %d)", ep.title or "Untitled", episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 class SetNumberBody(BaseModel):
@@ -620,15 +650,8 @@ class SetImageBody(BaseModel):
 
 
 @router.post("/{episode_id}/set-number", response_model=EpisodeOut)
-def set_episode_number(episode_id: int, body: SetNumberBody, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+def set_episode_number(episode_id: int, body: SetNumberBody, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id, perm="can_edit_metadata")
 
     if body.seq_number is None:
         # Clear the lock; let recalc assign automatically
@@ -645,42 +668,32 @@ def set_episode_number(episode_id: int, body: SetNumberBody, db: Session = Depen
     db.commit()
     db.refresh(ep)
     log.info("Episode number set: '%s' (ep %d) → %s", ep.title or "Untitled", episode_id, body.seq_number)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.post("/{episode_id}/set-image", response_model=EpisodeOut)
-def set_episode_image(episode_id: int, body: SetImageBody, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+def set_episode_image(episode_id: int, body: SetImageBody, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id, perm="can_edit_metadata")
+    from app.access import assert_url_allowed
+    assert_url_allowed(body.url, "Image URL")
     ep.custom_image_url = body.url or None
     db.commit()
     db.refresh(ep)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.post("/{episode_id}/upload-image", response_model=EpisodeOut)
 async def upload_episode_image(
     episode_id: int,
+    user: CurrentUser,
     image: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
     """Upload an image file to use as episode cover art."""
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+    ep, _ = episode_access(db, user, episode_id, perm="can_edit_metadata")
     if not ep.file_path:
         raise HTTPException(status_code=400, detail="Episode has no downloaded file")
+    _assert_file_in_base(ep.file_path, ep, db)
 
     art_path = os.path.splitext(ep.file_path)[0] + ".jpg"
     try:
@@ -698,7 +711,7 @@ async def upload_episode_image(
             log.warning("Episode cover upload rejected: not a valid image for ep %d", episode_id)
             raise HTTPException(status_code=400, detail="File is not a valid image")
         os.makedirs(os.path.dirname(art_path), exist_ok=True)
-        with open(art_path, "wb") as f:
+        with open_for_writing(art_path, "wb") as f:
             f.write(contents)
     except HTTPException:
         raise
@@ -711,7 +724,7 @@ async def upload_episode_image(
     db.commit()
     db.refresh(ep)
     log.info("Episode cover art uploaded: '%s' (ep %d)", ep.title or "Untitled", episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 class SetID3TagsBody(BaseModel):
@@ -733,17 +746,10 @@ class SetID3TagsBody(BaseModel):
 
 
 @router.post("/{episode_id}/set-id3-tags", response_model=EpisodeOut)
-def set_episode_id3_tags(episode_id: int, body: SetID3TagsBody, db: Session = Depends(get_db)):
+def set_episode_id3_tags(episode_id: int, body: SetID3TagsBody, user: CurrentUser, db: Session = Depends(get_db)):
     """Store per-episode custom ID3 tag values. Marks id3_tags_outdated=True so
     'Apply File Updates' will write them to the actual audio file."""
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+    ep, _ = episode_access(db, user, episode_id, perm="can_edit_metadata")
     if not ep.file_path:
         raise HTTPException(status_code=400, detail="Episode has no downloaded file")
 
@@ -752,19 +758,12 @@ def set_episode_id3_tags(episode_id: int, body: SetID3TagsBody, db: Session = De
     db.commit()
     db.refresh(ep)
     log.info("Custom ID3 tags %s for ep %d", "set" if body.tags else "cleared", episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.post("/{episode_id}/hide", response_model=EpisodeOut)
-def hide_episode(episode_id: int, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+def hide_episode(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id, perm="can_edit_metadata")
     ep.hidden = True
     db.flush()
     primary_id = ep.feed.primary_feed_id or ep.feed_id
@@ -772,19 +771,12 @@ def hide_episode(episode_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(ep)
     log.info("Episode hidden: '%s' (ep %d)", ep.title or "Untitled", episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.post("/{episode_id}/unhide", response_model=EpisodeOut)
-def unhide_episode(episode_id: int, db: Session = Depends(get_db)):
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+def unhide_episode(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
+    ep, _ = episode_access(db, user, episode_id, perm="can_edit_metadata")
     ep.hidden = False
     db.flush()
     primary_id = ep.feed.primary_feed_id or ep.feed_id
@@ -792,7 +784,7 @@ def unhide_episode(episode_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(ep)
     log.info("Episode unhidden: '%s' (ep %d)", ep.title or "Untitled", episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 class PlayedBody(BaseModel):
@@ -800,37 +792,23 @@ class PlayedBody(BaseModel):
 
 
 @router.post("/{episode_id}/played", response_model=EpisodeOut)
-def toggle_played(episode_id: int, body: PlayedBody | None = None, db: Session = Depends(get_db)):
+def toggle_played(episode_id: int, user: CurrentUser, body: PlayedBody | None = None, db: Session = Depends(get_db)):
     """Set or toggle the played state of an episode.
 
     With a body ({"played": true|false}) the state is *set*, so a repeated
     call is harmless — what the players use when an episode finishes.  With
     no body it toggles, as the row buttons always have.
     """
-    from datetime import datetime
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
-    target = body.played if body is not None else (not ep.played)
-    if target == ep.played:
-        return _ep_out(ep)
-    ep.played = target
-    if ep.played:
-        ep.last_played_at = datetime.utcnow()
-        if ep.duration:
-            from app.routers.stats import _parse_seconds
-            ep.play_position_seconds = _parse_seconds(ep.duration)
-    else:
-        ep.play_position_seconds = 0
+    ep, _ = episode_access(db, user, episode_id)
+    st = get_state(db, user.id, ep.id)
+    current = bool(st and st.played)
+    target = body.played if body is not None else (not current)
+    if target == current:
+        return _out_for(ep, db, user, st)
+    st = set_played(db, user.id, ep, target)
     db.commit()
-    db.refresh(ep)
-    log.info("Episode marked %s: '%s' (ep %d)", "played" if ep.played else "unplayed", ep.title or "Untitled", episode_id)
-    return _ep_out(ep)
+    log.info("Episode marked %s: '%s' (ep %d)", "played" if st.played else "unplayed", ep.title or "Untitled", episode_id)
+    return _out_for(ep, db, user, st)
 
 
 class ProgressBody(BaseModel):
@@ -847,37 +825,20 @@ class ProgressBody(BaseModel):
 
 
 @router.post("/{episode_id}/progress", response_model=EpisodeOut)
-def update_progress(episode_id: int, body: ProgressBody, db: Session = Depends(get_db)):
+def update_progress(episode_id: int, body: ProgressBody, user: CurrentUser, db: Session = Depends(get_db)):
     """Update playback position (called periodically by the audio player)."""
-    from datetime import datetime
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
-    # Clamped both ways here, so what lands in the row is always sane regardless
-    # of what any client sends or how old it is.
-    ep.play_position_seconds = min(1_000_000, max(0, body.position_seconds))
-    ep.last_played_at = datetime.utcnow()
+    ep, _ = episode_access(db, user, episode_id)
+    # Clamped both ways in set_progress, so what lands in the row is always
+    # sane regardless of what any client sends or how old it is.
+    st = set_progress(db, user.id, ep, body.position_seconds)
     db.commit()
-    db.refresh(ep)
-    return _ep_out(ep)
+    return _out_for(ep, db, user, st)
 
 
 @router.post("/{episode_id}/dismiss", response_model=EpisodeOut)
-def dismiss_failed(episode_id: int, db: Session = Depends(get_db)):
+def dismiss_failed(episode_id: int, user: CurrentUser, db: Session = Depends(get_db)):
     """Clear a failed episode back to pending (removes it from the failed list)."""
-    ep = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id == episode_id)
-        .first()
-    )
-    if not ep:
-        raise HTTPException(status_code=404, detail="Episode not found")
+    ep, _ = episode_access(db, user, episode_id, perm="can_download")
     if ep.status != "failed":
         raise HTTPException(status_code=409, detail="Episode is not failed")
     ep.status = "pending"
@@ -886,13 +847,15 @@ def dismiss_failed(episode_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(ep)
     log.info("Failed episode dismissed: '%s' (ep %d)", ep.title or "Untitled", episode_id)
-    return _ep_out(ep)
+    return _out_for(ep, db, user)
 
 
 @router.post("/dismiss-all-failed")
-def dismiss_all_failed(db: Session = Depends(get_db)):
+def dismiss_all_failed(user: CurrentUser, db: Session = Depends(get_db)):
     """Clear all failed episodes back to pending."""
-    episodes = db.query(Episode).filter(Episode.status == "failed", Episode.hidden.is_(False)).all()
+    episodes = db.query(Episode).filter(
+        Episode.status == "failed", Episode.hidden.is_(False),
+        Episode.feed_id.in_(accessible_feed_ids(db, user, perm="can_download"))).all()
     for ep in episodes:
         ep.status = "pending"
         ep.error_message = None
@@ -903,11 +866,12 @@ def dismiss_all_failed(db: Session = Depends(get_db)):
 
 
 @router.post("/retry-all-failed")
-def retry_all_failed(db: Session = Depends(get_db)):
+def retry_all_failed(user: CurrentUser, db: Session = Depends(get_db)):
     """Re-queue all failed episodes for download."""
     episodes = (
         db.query(Episode)
-        .filter(Episode.status == "failed", Episode.hidden.is_(False))
+        .filter(Episode.status == "failed", Episode.hidden.is_(False),
+                Episode.feed_id.in_(accessible_feed_ids(db, user, perm="can_download")))
         .all()
     )
     now = datetime.utcnow()
@@ -933,20 +897,23 @@ class BulkBody(BaseModel):
 
 
 @router.post("/bulk")
-def bulk_action(body: BulkBody, db: Session = Depends(get_db)):
+def bulk_action(body: BulkBody, user: CurrentUser, db: Session = Depends(get_db)):
     """Apply an action to multiple episodes at once."""
     from datetime import datetime
-    episodes = (
-        db.query(Episode)
-        .options(joinedload(Episode.feed))
-        .filter(Episode.id.in_(body.episode_ids))
-        .all()
-    )
+    action = body.action
+    perm = {"download": "can_download", "delete_file": "can_manage_files",
+            "hide": "can_edit_metadata", "unhide": "can_edit_metadata",
+            "mark_played": None, "mark_unplayed": None}
+    if action not in perm:
+        raise HTTPException(status_code=400, detail="Unknown action")
+    # Ids the caller cannot see are skipped (indistinguishable from ids that
+    # do not exist); a visible episode without the permission
+    # refuses the whole batch before anything is written.
+    episodes, _access = episodes_access(db, user, body.episode_ids, perm=perm[action])
     if not episodes:
         return {"affected": 0}
 
     affected = 0
-    action = body.action
 
     if action == "download":
         now = datetime.utcnow()
@@ -963,13 +930,7 @@ def bulk_action(body: BulkBody, db: Session = Depends(get_db)):
 
     elif action == "delete_file":
         for ep in episodes:
-            if ep.file_path and os.path.exists(ep.file_path):
-                os.remove(ep.file_path)
-                base = os.path.splitext(ep.file_path)[0]
-                for ext in (".xml", ".jpg", ".png", ".webp"):
-                    sidecar = (ep.file_path + ext) if ext == ".xml" else (base + ext)
-                    if os.path.exists(sidecar):
-                        os.remove(sidecar)
+            _unlink_owned_file(ep, db)
             ep.status = "pending"
             ep.file_path = None
             ep.file_size = None
@@ -1001,16 +962,27 @@ def bulk_action(body: BulkBody, db: Session = Depends(get_db)):
         db.commit()
 
     elif action == "mark_played":
+        now = datetime.utcnow()
+        states = load_states(db, user.id, [e.id for e in episodes])
         for ep in episodes:
-            ep.played = True
-            ep.last_played_at = datetime.utcnow()
+            st = states.get(ep.id)
+            if st is None:
+                st = EpisodeUserState(user_id=user.id, episode_id=ep.id, play_position_seconds=0)
+                db.add(st)
+            # Bulk keeps the position as it is (the single-episode endpoint
+            # moves it to the end).
+            st.played = True
+            st.last_played_at = now
             affected += 1
         db.commit()
 
     elif action == "mark_unplayed":
+        states = load_states(db, user.id, [e.id for e in episodes])
         for ep in episodes:
-            ep.played = False
-            ep.play_position_seconds = 0
+            st = states.get(ep.id)
+            if st is not None:
+                st.played = False
+                st.play_position_seconds = 0
             affected += 1
         db.commit()
 
