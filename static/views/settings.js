@@ -1039,7 +1039,7 @@ function _apiKeyBadge(k) {
   const createdMs = k.created_at ? _utcDate(k.created_at)?.getTime() : null;
   const lastUsedMs = k.last_used_at ? _utcDate(k.last_used_at)?.getTime() : null;
   if (!lastUsedMs) {
-    // Never-used keys older than a few minutes are almost certainly enrolments
+    // Never-used keys older than a few minutes are almost certainly enrollments
     // that never reached the client. We only badge them once they cross the
     // orphan threshold so a freshly-minted key doesn't flash a warning.
     if (createdMs && (now - createdMs) > _API_KEY_ORPHAN_DAYS * 86_400_000) {
@@ -1289,7 +1289,7 @@ window._apiKeyPurgeUnused = function () {
     </p>
     <p style="color:var(--text-3);font-size:12px;margin-bottom:20px">
       A never-used key is usually a client that was uninstalled or whose
-      enrolment response was lost. A stale key is usually a device you no longer
+      enrollment response was lost. A stale key is usually a device you no longer
       use.
     </p>
     <div class="modal-actions">
