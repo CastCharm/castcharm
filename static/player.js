@@ -16,6 +16,7 @@ const Player = (() => {
   let _autoPlayedFired = false;   // prevent firing multiple times per episode
   let _sleepTimer = null;
   let _sleepMinutes = 0;          // 0 = off
+  let _sleepEpisodes = 0;         // stop when this many more episodes end; 0 = off
   let _sleepEnd = null;
   let _sleepTickId = null;
   let _expanded = false;
@@ -118,6 +119,12 @@ const Player = (() => {
       }
       _updatePlayIcons(_playIcon());
       _syncPlayBtns();
+      if (_sleepEpisodes > 0 && --_sleepEpisodes === 0) {
+        _updateSleepDisplay();
+        Toast.info("Sleep timer: playback stopped");
+        return;
+      }
+      _updateSleepDisplay();
       // Auto-play next episode
       const epId = _currentEp?.id;
       if (epId) window._autoPlayNext?.(epId);
@@ -340,17 +347,22 @@ const Player = (() => {
 
   // ── Sleep timer ────────────────────────────────────────────
 
-  const _SLEEP_OPTIONS = [0, 15, 30, 45, 60]; // 0 = off
+  // The sleep button cycles through these: a number of minutes, or a number of
+  // episodes to finish (1 = the end of this one) before playback stops.
+  const _SLEEP_OPTIONS = [{}, { minutes: 15 }, { minutes: 30 }, { minutes: 45 }, { minutes: 60 },
+                          { episodes: 1 }, { episodes: 2 }, { episodes: 3 }];
 
   function _clearSleepTimer() {
     if (_sleepTimer) { clearTimeout(_sleepTimer); _sleepTimer = null; }
     if (_sleepTickId) { clearInterval(_sleepTickId); _sleepTickId = null; }
     _sleepEnd = null;
+    _sleepEpisodes = 0;
   }
 
-  function _setSleepTimer(minutes) {
+  function _setSleepTimer({ minutes = 0, episodes = 0 } = {}) {
     _clearSleepTimer();
     _sleepMinutes = minutes;
+    _sleepEpisodes = episodes;
     if (minutes === 0) {
       _updateSleepDisplay();
       return;
@@ -369,6 +381,16 @@ const Player = (() => {
   function _updateSleepDisplay() {
     const el = _el("player-full-sleep-label");
     if (!el) return;
+    const btn = _el("player-full-sleep-btn");
+    if (btn) {
+      btn.title = _sleepEpisodes === 1 ? "Sleep timer: stop at the end of this episode"
+        : _sleepEpisodes > 1 ? `Sleep timer: stop after ${_sleepEpisodes} episodes`
+        : "Sleep timer";
+    }
+    if (_sleepEpisodes > 0) {
+      el.textContent = _sleepEpisodes === 1 ? "End" : `${_sleepEpisodes} ep`;
+      return;
+    }
     if (!_sleepEnd || _sleepMinutes === 0) {
       el.textContent = "Sleep";
       return;
@@ -633,10 +655,9 @@ const Player = (() => {
 
     // ── Full overlay — sleep ──
     _el("player-full-sleep-btn")?.addEventListener("click", () => {
-      const cur = _sleepMinutes;
-      const idx = _SLEEP_OPTIONS.indexOf(cur);
-      const next = _SLEEP_OPTIONS[(idx + 1) % _SLEEP_OPTIONS.length];
-      _setSleepTimer(next);
+      const idx = _SLEEP_OPTIONS.findIndex((o) =>
+        (o.minutes || 0) === (_sleepEnd ? _sleepMinutes : 0) && (o.episodes || 0) === _sleepEpisodes);
+      _setSleepTimer(_SLEEP_OPTIONS[(idx + 1) % _SLEEP_OPTIONS.length]);
     });
 
     // ── Full overlay — mark played ──
