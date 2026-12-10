@@ -134,10 +134,16 @@ def test_serial_feed_autodetects_only_when_unset(client, monkeypatch):
 
 
 def test_default_play_order_applies_to_feeds_without_their_own(client):
+    # Episodes carry their feed's order too: the web player sets up "what
+    # plays next" from it, so it must agree with the feed and the player.
+    def episode_order(fid, ids):
+        return client.get(f"/api/episodes/{ids[0]}").json()["feed_play_order"]
+
     # Out of the box, an unconfigured feed is listened to in chronological order.
     fid, ids = _feed_with_episodes(client, None)
     body = client.get(f"/api/feeds/{fid}").json()
     assert body["play_order"] == "oldest" and body["next_up"]["episode_id"] == ids[0]
+    assert episode_order(fid, ids) == "oldest"
     assert _play(client, fid)["current_episode_id"] == ids[0]
     # Changing the instance default changes every feed that has no setting of its own…
     r = client.put("/api/settings", json={"default_play_order": "newest"})
@@ -145,8 +151,10 @@ def test_default_play_order_applies_to_feeds_without_their_own(client):
     body = client.get(f"/api/feeds/{fid}").json()
     assert body["play_order"] == "newest" and body["next_up"] is None
     assert _play(client, fid)["current_episode_id"] == ids[-1]
+    assert episode_order(fid, ids) == "newest"
     # …but a feed's own choice always wins.
     client.put(f"/api/feeds/{fid}", json={"play_order": "oldest"})
     assert _play(client, fid)["current_episode_id"] == ids[0]
+    assert episode_order(fid, ids) == "oldest"
     assert client.put("/api/settings", json={"default_play_order": "sideways"}).status_code == 422
 

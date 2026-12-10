@@ -141,7 +141,6 @@ def _ep_out(ep: Episode, state: EpisodeUserState | None = None) -> EpisodeOut:
     apply_state(out, state)
     if ep.feed:
         out.feed_title = ep.feed.title
-        out.feed_play_order = ep.feed.play_order or "newest"
         # Our own cover endpoint, never the feed's RSS artwork URL. Handing that
         # out made every episode row fetch art from the podcast host directly,
         # which disclosed the user's IP and reading habits to a third party — one
@@ -176,12 +175,19 @@ def episode_outs(episodes: list[Episode], db: Session, user: User,
     may do with each, and nothing a sharee must not see. Pass *states*
     (episode id -> row) when they were loaded already."""
     from app.access import redact_for_sharee
+    from app.routers.player import effective_play_order
     if states is None:
         states = load_states(db, user.id, [e.id for e in episodes])
     perms = permissions_by_feed(db, user, [e.feed_id for e in episodes])
+    # The web player decides from this whether "what plays next" follows the
+    # feed, so it is the same order the player itself uses: the feed's own,
+    # else this listener's default.
+    feeds = {e.feed_id: e.feed for e in episodes if e.feed}
+    play_order = {fid: effective_play_order(f, db, user) for fid, f in feeds.items()}
     outs = []
     for ep in episodes:
         o = _ep_out(ep, states.get(ep.id))
+        o.feed_play_order = play_order.get(ep.feed_id)
         o.permissions = perms.get(ep.feed_id, {})
         outs.append(redact_for_sharee(o, o.permissions))
     return outs
