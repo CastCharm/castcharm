@@ -202,6 +202,8 @@ uvicorn app.main:app --reload --port 8000
 
 The frontend is plain HTML/CSS/JS — no build step required.
 
+Want to contribute? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ---
 
 ## License
