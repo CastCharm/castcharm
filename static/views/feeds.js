@@ -20,6 +20,7 @@ const _FEED_SORTS = [
   { value: "episodes", label: "Most episodes"   },
   { value: "unplayed", label: "Most unplayed"   },
   { value: "backlog",  label: "Backlog %"        },
+  { value: "downloaded", label: "Recently downloaded" },
   { value: "synced",   label: "Recently synced" },
   { value: "added",    label: "Date added"      },
 ];
@@ -36,6 +37,7 @@ function _sortFeeds(feeds) {
       s.sort((a, b) => bp(b) - bp(a));
       break;
     }
+    case "downloaded": s.sort((a, b) => (b.last_download_at || "").localeCompare(a.last_download_at || "")); break;
     case "synced": s.sort((a, b) => (b.last_checked || "").localeCompare(a.last_checked || "")); break;
     case "added":  s.sort((a, b) => (b.created_at  || "").localeCompare(a.created_at  || "")); break;
   }
