@@ -347,10 +347,35 @@ const Player = (() => {
 
   // ── Sleep timer ────────────────────────────────────────────
 
-  // The sleep button cycles through these: a number of minutes, or a number of
-  // episodes to finish (1 = the end of this one) before playback stops.
-  const _SLEEP_OPTIONS = [{}, { minutes: 15 }, { minutes: 30 }, { minutes: 45 }, { minutes: 60 },
-                          { episodes: 1 }, { episodes: 2 }, { episodes: 3 }];
+  // The sleep menu, the same choices as the Android app: a number of minutes,
+  // or a number of episodes to finish (1 = the end of this one).
+  const _SLEEP_OPTIONS = [
+    { label: "Off" },
+    { label: "5 min", minutes: 5 },
+    { label: "10 min", minutes: 10 },
+    { label: "15 min", minutes: 15 },
+    { label: "30 min", minutes: 30 },
+    { label: "60 min", minutes: 60 },
+    { label: "End of episode", episodes: 1 },
+    { label: "After 2 episodes", episodes: 2 },
+    { label: "After 3 episodes", episodes: 3 },
+  ];
+
+  function _sleepOptionActive(o) {
+    if (o.episodes) return o.episodes === _sleepEpisodes;
+    if (o.minutes) return !!_sleepEnd && o.minutes === _sleepMinutes;
+    return !_sleepEnd && !_sleepEpisodes;
+  }
+
+  function _renderSleepMenu() {
+    const menu = _el("player-sleep-menu");
+    if (!menu) return;
+    menu.innerHTML = _SLEEP_OPTIONS.map((o, i) => {
+      const on = _sleepOptionActive(o);
+      return `<button type="button" role="menuitemradio" aria-checked="${on}" data-sleep-option="${i}"
+        ${on ? 'style="font-weight:600"' : ""}><span style="width:14px">${on ? "✓" : ""}</span>${o.label}</button>`;
+    }).join("");
+  }
 
   function _clearSleepTimer() {
     if (_sleepTimer) { clearTimeout(_sleepTimer); _sleepTimer = null; }
@@ -388,7 +413,7 @@ const Player = (() => {
         : "Sleep timer";
     }
     if (_sleepEpisodes > 0) {
-      el.textContent = _sleepEpisodes === 1 ? "End" : `${_sleepEpisodes} ep`;
+      el.textContent = _sleepEpisodes === 1 ? "End" : `${_sleepEpisodes} eps`;
       return;
     }
     if (!_sleepEnd || _sleepMinutes === 0) {
@@ -654,10 +679,18 @@ const Player = (() => {
     });
 
     // ── Full overlay — sleep ──
+    // Opens a menu of choices; the page-wide handler closes it on a click elsewhere.
     _el("player-full-sleep-btn")?.addEventListener("click", () => {
-      const idx = _SLEEP_OPTIONS.findIndex((o) =>
-        (o.minutes || 0) === (_sleepEnd ? _sleepMinutes : 0) && (o.episodes || 0) === _sleepEpisodes);
-      _setSleepTimer(_SLEEP_OPTIONS[(idx + 1) % _SLEEP_OPTIONS.length]);
+      const wrap = _el("player-sleep-wrap");
+      if (!wrap) return;
+      _renderSleepMenu();
+      wrap.toggleAttribute("data-open");
+    });
+    _el("player-sleep-menu")?.addEventListener("click", (e) => {
+      const item = e.target.closest("[data-sleep-option]");
+      if (!item) return;
+      _setSleepTimer(_SLEEP_OPTIONS[Number(item.dataset.sleepOption)]);
+      _el("player-sleep-wrap")?.removeAttribute("data-open");
     });
 
     // ── Full overlay — mark played ──
@@ -882,10 +915,14 @@ const Player = (() => {
               <span id="player-full-speed" class="player-ctrl-icon-text">1×</span>
               <span class="player-ctrl-label">Speed</span>
             </button>
-            <button id="player-full-sleep-btn" class="player-ctrl-btn" title="Sleep timer">
-              ${_SVG_MOON}
-              <span id="player-full-sleep-label" class="player-ctrl-label">Sleep</span>
-            </button>
+            <div class="ep-more-wrap" id="player-sleep-wrap">
+              <button id="player-full-sleep-btn" class="player-ctrl-btn" title="Sleep timer" aria-haspopup="menu">
+                ${_SVG_MOON}
+                <span id="player-full-sleep-label" class="player-ctrl-label">Sleep</span>
+              </button>
+              <div class="ep-more-dropdown" id="player-sleep-menu" role="menu"
+                   style="top:auto;bottom:calc(100% + 6px);left:50%;right:auto;transform:translateX(-50%);min-width:170px"></div>
+            </div>
             <button id="player-full-mark-played" class="player-ctrl-btn" title="Mark as played">
               ${_SVG_CHECK_CIRCLE}
               <span class="player-ctrl-label">Mark Played</span>
