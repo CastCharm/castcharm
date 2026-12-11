@@ -59,7 +59,8 @@ async function renderPlaylists() {
       <div id="playlist-list" class="playlist-grid"></div>
     </div>`;
 
-  document.getElementById("btn-new-playlist").addEventListener("click", _showCreateDialog);
+  // Not passed directly: the click event would arrive as addEpisodeId.
+  document.getElementById("btn-new-playlist").addEventListener("click", () => _showCreateDialog());
   await _loadPlaylists();
 }
 
