@@ -152,7 +152,7 @@
       </table>
 
       <h3>Advanced options</h3>
-      <p>You can safely skip this section unless you're running CastCharm behind a reverse proxy in another container, or building your own image.</p>
+      <p>You can safely skip this section unless you're running CastCharm behind a reverse proxy in another container, sharing the downloads folder with other apps or a NAS, or building your own image.</p>
 
       <table class="config-table">
         <thead>
@@ -182,6 +182,11 @@
             <td>CASTCHARM_MAX_REDIRECTS</td>
             <td>20</td>
             <td>How many redirects the server follows for one feed, artwork or episode download. Ad-supported podcasts often pass through several tracking services first.</td>
+          </tr>
+          <tr>
+            <td>PUID / PGID</td>
+            <td>1000</td>
+            <td>User and group IDs the server runs as, and that own <code>/data</code> and <code>/downloads</code>. Set them to your own user's IDs (<code>id -u</code>, <code>id -g</code>) when the downloads folder is shared with other apps or lives on a NAS. 0 (root) isn't allowed. Use these rather than Docker's <code>user:</code> setting, which CastCharm doesn't support.</td>
           </tr>
           <tr>
             <td>APP_VERSION</td>

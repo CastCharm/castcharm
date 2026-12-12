@@ -57,7 +57,7 @@ The `DATABASE_URL`, `DEFAULT_DOWNLOAD_PATH`, and `CLEAN_RSS_PATH` variables insi
 
 ### Advanced options
 
-Skip this unless you're running behind a reverse proxy in another container or building your own image.
+Skip this unless you're running behind a reverse proxy in another container, sharing the downloads folder with other apps or a NAS, or building your own image.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -65,6 +65,7 @@ Skip this unless you're running behind a reverse proxy in another container or b
 | `CASTCHARM_MAX_DOWNLOAD_MB` | `4096` | Largest single episode file the server will download, in MB. |
 | `CASTCHARM_MIN_FREE_MB` | `1024` | Downloads stop when the download disk would drop below this much free space, in MB. |
 | `CASTCHARM_MAX_REDIRECTS` | `20` | How many redirects the server follows for one feed, artwork or episode download. Ad-supported podcasts often pass through several tracking services first. |
+| `PUID` / `PGID` | `1000` | User and group IDs the server runs as, and that own `/data` and `/downloads`. Set them to your own user's IDs (`id -u`, `id -g`) when the downloads folder is shared with other apps or lives on a NAS. 0 (root) isn't allowed. Use these rather than Docker's `user:` setting, which CastCharm doesn't support. |
 | `APP_VERSION` | `dev` | Version string reported by `/api/status` and shown in the API docs. Set automatically by official container images. |
 
 The login cookie's `Secure` flag is set automatically based on whether the current request came in over HTTPS — no configuration needed for either plain-HTTP or HTTPS deployments.
