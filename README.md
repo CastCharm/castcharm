@@ -97,6 +97,8 @@ services:
       - DEFAULT_DOWNLOAD_PATH=/downloads
       - CLEAN_RSS_PATH=/downloads/clean-rss
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 ```
 
 ### Build from source
