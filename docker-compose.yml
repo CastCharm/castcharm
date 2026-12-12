@@ -17,6 +17,8 @@ services:
       - DATABASE_URL=sqlite:////data/castcharm.db
       - DEFAULT_DOWNLOAD_PATH=/downloads
       - CLEAN_RSS_PATH=/downloads/clean-rss
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
